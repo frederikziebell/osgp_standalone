@@ -134,6 +134,12 @@ A few more stats round it out:
   OK" until either signals a problem, and nothing at all on non-Pi hardware where
   neither source exists.
 
+  The firmware's own "ever" flag is sticky for the Pi's entire uptime - a single blip
+  right after boot would otherwise show a warning forever. `sysinfo.py` tracks its own
+  "last seen active" timestamp instead (monotonic clock) and only shows the yellow
+  warning if that was within the last 4 hours; a real-time under-voltage/throttling
+  event still turns it red immediately regardless of history.
+
 ## Files
 
 | File | Purpose |

@@ -8,6 +8,7 @@ than raising, so the dashboard can just omit it.
 import glob
 import os
 import subprocess
+import time
 
 
 def _read_temp_c():
@@ -131,6 +132,14 @@ _THROTTLED_THROTTLED_NOW = 0x4
 _THROTTLED_UNDERVOLTAGE_EVER = 0x1 << 16
 _THROTTLED_THROTTLED_EVER = 0x4 << 16
 
+# The firmware/kernel only ever give us "right now" or "ever since boot" - no timestamp
+# for the latter, so a single blip right after boot would otherwise show a warning for
+# the entire uptime of the Pi, even once. We track our own "last seen active" instant
+# instead (monotonic, so an NTP step can't fool it - same reasoning as meter_reader.py's
+# session-age tracking) and only warn if that was within this window.
+_UNDERVOLTAGE_RECENT_WINDOW_SECONDS = 4 * 3600
+_last_power_issue_monotonic = None
+
 
 def _read_power_status():
     # Prefer vcgencmd: needs the binary (ships by default on Raspberry Pi OS) and the
@@ -143,13 +152,13 @@ def _read_power_status():
         if result.returncode == 0:
             _, _, hex_value = result.stdout.strip().partition("=")
             bits = int(hex_value, 16)
-            return {
+            return _with_recency({
                 "source": "vcgencmd",
                 "undervoltage_now": bool(bits & _THROTTLED_UNDERVOLTAGE_NOW),
                 "undervoltage_ever": bool(bits & _THROTTLED_UNDERVOLTAGE_EVER),
                 "throttled_now": bool(bits & _THROTTLED_THROTTLED_NOW),
                 "throttled_ever": bool(bits & _THROTTLED_THROTTLED_EVER),
-            }
+            })
     except (OSError, subprocess.SubprocessError, ValueError):
         pass
 
@@ -165,14 +174,37 @@ def _read_power_status():
                 alarm = int(f.read().strip())
         except (OSError, ValueError):
             continue
-        return {
+        return _with_recency({
             "source": "sysfs",
             "undervoltage_now": bool(alarm),
             "undervoltage_ever": None,
             "throttled_now": None,
             "throttled_ever": None,
-        }
+        })
     return None
+
+
+def _with_recency(result):
+    # Adds 'issue_recent': whether an undervoltage/throttled condition was observed (by
+    # us, personally - see module comment above) within the last
+    # _UNDERVOLTAGE_RECENT_WINDOW_SECONDS. Dashboard warning color should key off this,
+    # not the raw '..._ever' flags, which stay true for the Pi's entire uptime.
+    global _last_power_issue_monotonic
+    now_active = bool(result.get("undervoltage_now")) or bool(result.get("throttled_now"))
+    ever_flag_set = bool(result.get("undervoltage_ever")) or bool(result.get("throttled_ever"))
+    if now_active:
+        _last_power_issue_monotonic = time.monotonic()
+    elif ever_flag_set and _last_power_issue_monotonic is None:
+        # The flag was already set the first time we ever checked - it predates our own
+        # polling (e.g. a blip right at boot, before this process started), so we don't
+        # know exactly when it happened. Treat it as observed just now rather than
+        # warning for the rest of the Pi's uptime; it'll clear after one window instead.
+        _last_power_issue_monotonic = time.monotonic()
+    result["issue_recent"] = (
+        _last_power_issue_monotonic is not None
+        and time.monotonic() - _last_power_issue_monotonic < _UNDERVOLTAGE_RECENT_WINDOW_SECONDS
+    )
+    return result
 
 
 def get_system_stats(db_path=None):

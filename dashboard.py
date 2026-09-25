@@ -341,9 +341,9 @@ async function pollSystem() {
     if (p.undervoltage_now || p.throttled_now) {
       cls = "stat-critical";
       label = "PWR " + (p.undervoltage_now ? "undervoltage" : "throttled") + " now";
-    } else if (p.undervoltage_ever || p.throttled_ever) {
+    } else if (p.issue_recent) {
       cls = "stat-warning";
-      label = "PWR issue since boot";
+      label = "PWR issue recently";
     }
     parts.push(`<span class="${cls}">${label}</span>`);
   }
