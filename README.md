@@ -148,9 +148,10 @@ A few more stats round it out:
 
 `meter_reader.py`, `c1218.py`, `crc16.py`, `tests/fake_serial.py` and
 `tests/test_port.py` are leftover from the `main` branch's OSGP-over-serial approach.
-Nothing on this branch imports them anymore - they're unused dead code, kept only
-because removing files needed explicit approval this session didn't have yet. Safe to
-delete if you don't need the serial-based approach as a fallback.
+Nothing on this branch imports them anymore, and `tests/test_port.py` is no longer run
+by the pre-commit hook either - they're unused dead code, kept only because removing
+files needed explicit approval this session didn't have yet. Safe to delete if you
+don't need the serial-based approach as a fallback.
 
 ## Config
 
