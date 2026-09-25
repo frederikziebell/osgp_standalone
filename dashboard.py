@@ -24,7 +24,7 @@ DASHBOARD_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Smart Meter Live Dashboard</title>
+<title>EcoTracker Live Dashboard</title>
 <style>
   :root {
     color-scheme: light;
@@ -155,7 +155,7 @@ DASHBOARD_HTML = """<!doctype html>
 <body>
 <div class="wrap">
   <header>
-    <h1>Smart Meter Live Dashboard</h1>
+    <h1>EcoTracker Live Dashboard</h1>
     <div class="status-col">
       <div class="status"><span class="dot" id="dot"></span><span id="status-text">Loading...</span></div>
       <div class="sysinfo" id="sysinfo"></div>
@@ -163,35 +163,22 @@ DASHBOARD_HTML = """<!doctype html>
   </header>
 
   <div class="hero">
-    <div class="label">Forward active power</div>
+    <div class="label">Total power</div>
     <div class="value" id="hero-power">&#8211;<span class="unit">W</span></div>
   </div>
 
   <div class="section-title">Power</div>
-  <div class="grid grid-3">
-    <div class="tile"><div class="label">Reverse active power</div><div class="value" id="rev-power">&#8211;<span class="unit">W</span></div></div>
-    <div class="tile"><div class="label">Import reactive power</div><div class="value" id="import-var">&#8211;<span class="unit">VAr</span></div></div>
-    <div class="tile"><div class="label">Export reactive power</div><div class="value" id="export-var">&#8211;<span class="unit">VAr</span></div></div>
-  </div>
-
-  <div class="section-title">Current</div>
-  <div class="grid grid-3">
-    <div class="tile"><div class="label">L1</div><div class="value" id="l1-a">&#8211;<span class="unit">A</span></div></div>
-    <div class="tile"><div class="label">L2</div><div class="value" id="l2-a">&#8211;<span class="unit">A</span></div></div>
-    <div class="tile"><div class="label">L3</div><div class="value" id="l3-a">&#8211;<span class="unit">A</span></div></div>
-  </div>
-
-  <div class="section-title">Voltage</div>
-  <div class="grid grid-3">
-    <div class="tile"><div class="label">L1</div><div class="value" id="l1-v">&#8211;<span class="unit">V</span></div></div>
-    <div class="tile"><div class="label">L2</div><div class="value" id="l2-v">&#8211;<span class="unit">V</span></div></div>
-    <div class="tile"><div class="label">L3</div><div class="value" id="l3-v">&#8211;<span class="unit">V</span></div></div>
+  <div class="grid">
+    <div class="tile"><div class="label">Average power</div><div class="value" id="power-avg">&#8211;<span class="unit">W</span></div></div>
+    <div class="tile"><div class="label">L1</div><div class="value" id="phase1-power">&#8211;<span class="unit">W</span></div></div>
+    <div class="tile"><div class="label">L2</div><div class="value" id="phase2-power">&#8211;<span class="unit">W</span></div></div>
+    <div class="tile"><div class="label">L3</div><div class="value" id="phase3-power">&#8211;<span class="unit">W</span></div></div>
   </div>
 
   <div class="section-title">Energy (cumulative)</div>
   <div class="grid">
-    <div class="tile"><div class="label">Forward active</div><div class="value" id="fwd-kwh">&#8211;<span class="unit">kWh</span></div></div>
-    <div class="tile"><div class="label">Reverse active</div><div class="value" id="rev-kwh">&#8211;<span class="unit">kWh</span></div></div>
+    <div class="tile"><div class="label">Energy in</div><div class="value" id="energy-in-kwh">&#8211;<span class="unit">kWh</span></div></div>
+    <div class="tile"><div class="label">Energy out</div><div class="value" id="energy-out-kwh">&#8211;<span class="unit">kWh</span></div></div>
   </div>
 
   <footer id="footer">Waiting for first reading&hellip;</footer>
@@ -240,26 +227,29 @@ async function poll() {
     return;
   }
 
-  setValue("hero-power", fmt(data.fwd_active_power_w, 0));
-  setValue("rev-power", fmt(data.rev_active_power_w, 0));
-  setValue("import-var", fmt(data.import_reactive_var, 0));
-  setValue("export-var", fmt(data.export_reactive_var, 0));
-  setValue("l1-a", fmt(data.l1_current_a, 3));
-  setValue("l2-a", fmt(data.l2_current_a, 3));
-  setValue("l3-a", fmt(data.l3_current_a, 3));
-  setValue("l1-v", fmt(data.l1_voltage_v, 1));
-  setValue("l2-v", fmt(data.l2_voltage_v, 1));
-  setValue("l3-v", fmt(data.l3_voltage_v, 1));
-  setValue("fwd-kwh", data.fwd_active_energy_wh != null ? fmt(data.fwd_active_energy_wh / 1000, 0) : null);
-  setValue("rev-kwh", data.rev_active_energy_wh != null ? fmt(data.rev_active_energy_wh / 1000, 0) : null);
+  setValue("hero-power", fmt(data.power_w, 0));
+  setValue("power-avg", fmt(data.power_avg_w, 0));
+  setValue("phase1-power", fmt(data.power_phase1_w, 0));
+  setValue("phase2-power", fmt(data.power_phase2_w, 0));
+  setValue("phase3-power", fmt(data.power_phase3_w, 0));
+  setValue("energy-in-kwh", data.energy_in_wh != null ? fmt(data.energy_in_wh / 1000, 0) : null);
+  setValue("energy-out-kwh", data.energy_out_wh != null ? fmt(data.energy_out_wh / 1000, 0) : null);
 
   const footer = document.getElementById("footer");
   if (data.last_update) {
     const age = Date.now() - new Date(data.last_update).getTime();
     const stale = age > STALE_AFTER_MS;
-    footer.textContent = "Last meter reading: " + new Date(data.last_update).toLocaleString();
+    let text = "Last EcoTracker poll: " + new Date(data.last_update).toLocaleString();
+    if (data.age_power_ms != null) {
+      text += " · meter reading age: " + Math.round(data.age_power_ms / 1000) + "s";
+    }
+    if (data.ssid) {
+      text += " · EcoTracker WiFi: " + data.ssid;
+      if (data.rssi_dbm != null) text += " (" + Math.round(data.rssi_dbm) + " dBm)";
+    }
+    footer.textContent = text;
     if (!data.connected && stale) {
-      setStatus(false, "No live session - last good reading " + Math.round(age / 1000) + "s ago");
+      setStatus(false, "No contact with the EcoTracker - last good reading " + Math.round(age / 1000) + "s ago");
     } else if (stale) {
       setStatus(false, "Readings are stale (" + Math.round(age / 1000) + "s old)");
     } else {
@@ -368,18 +358,13 @@ setInterval(pollSystem, 5000);
 // ---------------------------------------------------------------------
 
 const METRICS = [
-  { field: "fwd_active_power_w", label: "Forward active power", unit: "W", digits: 0 },
-  { field: "rev_active_power_w", label: "Reverse active power", unit: "W", digits: 0 },
-  { field: "import_reactive_var", label: "Import reactive power", unit: "VAr", digits: 0 },
-  { field: "export_reactive_var", label: "Export reactive power", unit: "VAr", digits: 0 },
-  { field: "l1_current_a", label: "L1 current", unit: "A", digits: 2 },
-  { field: "l2_current_a", label: "L2 current", unit: "A", digits: 2 },
-  { field: "l3_current_a", label: "L3 current", unit: "A", digits: 2 },
-  { field: "l1_voltage_v", label: "L1 voltage", unit: "V", digits: 1 },
-  { field: "l2_voltage_v", label: "L2 voltage", unit: "V", digits: 1 },
-  { field: "l3_voltage_v", label: "L3 voltage", unit: "V", digits: 1 },
-  { field: "fwd_active_energy_wh", label: "Forward active energy", unit: "Wh", digits: 0, integer: true },
-  { field: "rev_active_energy_wh", label: "Reverse active energy", unit: "Wh", digits: 0, integer: true },
+  { field: "power_w", label: "Total power", unit: "W", digits: 0 },
+  { field: "power_avg_w", label: "Average power", unit: "W", digits: 0 },
+  { field: "power_phase1_w", label: "L1 power", unit: "W", digits: 0 },
+  { field: "power_phase2_w", label: "L2 power", unit: "W", digits: 0 },
+  { field: "power_phase3_w", label: "L3 power", unit: "W", digits: 0 },
+  { field: "energy_in_wh", label: "Energy in", unit: "Wh", digits: 0, integer: true },
+  { field: "energy_out_wh", label: "Energy out", unit: "Wh", digits: 0, integer: true },
 ];
 
 const metricSelect = document.getElementById("metric-select");
@@ -478,10 +463,9 @@ function drawChart() {
   const xs = points.map(p => p.bucket_ts);
   const ys = points.map(p => p[metric.field]);
   const minX = xs[0], maxX = xs[xs.length - 1];
-  // Y-axis always includes zero as its baseline - most fields here (current, voltage,
-  // energy) are never negative anyway, but power/reactive-power fields can be, so pin
-  // to zero rather than assuming, and only pad below it when there's actual negative
-  // data to show.
+  // Y-axis always includes zero as its baseline - energy is never negative anyway, but
+  // power fields can be (exporting rather than importing), so pin to zero rather than
+  // assuming, and only pad below it when there's actual negative data to show.
   const dataMin = Math.min(0, ...ys), dataMax = Math.max(0, ...ys);
   const axis = niceAxisTicks(dataMin, dataMax, 5, metric.integer);
   const minY = axis.min, maxY = axis.max;

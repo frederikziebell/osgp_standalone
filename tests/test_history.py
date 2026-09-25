@@ -49,8 +49,8 @@ class TestInsertAndQuery(HistoryTestCase):
             history.insert_reading(self.db_path, make_snapshot(i), now=base + i * 60)
         buckets = history.query_history(self.db_path, base, base + 600, 120)
         self.assertEqual(len(buckets), 5)
-        self.assertAlmostEqual(buckets[0]["fwd_active_power_w"], 0.5)
-        self.assertAlmostEqual(buckets[-1]["fwd_active_power_w"], 8.5)
+        self.assertAlmostEqual(buckets[0]["power_w"], 0.5)
+        self.assertAlmostEqual(buckets[-1]["power_w"], 8.5)
 
     def test_query_range_preset_unknown_name(self):
         self.assertIsNone(history.query_range_preset(self.db_path, "decade"))
@@ -78,7 +78,7 @@ class TestCoarsening(HistoryTestCase):
         rows = history.query_history(self.db_path, start, end, 300)
         self.assertEqual(len(rows), 2880 // 5)
         for row in rows:
-            self.assertAlmostEqual(row["fwd_active_power_w"], 10.0)
+            self.assertAlmostEqual(row["power_w"], 10.0)
 
     def test_coarsen_year_is_idempotent(self):
         self._insert_year(2025, n_days=1)

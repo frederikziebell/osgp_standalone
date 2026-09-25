@@ -223,12 +223,16 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(main_mod.parse_int(props, "missing", 7), 7)
 
     def test_example_config_parses(self):
+        # config.properties.example belongs to whatever's currently on main.py's branch
+        # (EcoTracker-specific keys here, not the OSGP serial-protocol ones this file's
+        # other tests exercise) - this only checks that load_properties()/parse_int(),
+        # the generic parsing utilities, handle the real shipped file correctly.
         example = os.path.join(os.path.dirname(HERE), "config.properties.example")
         props = main_mod.load_properties(example)
-        self.assertEqual(props["port"], "/dev/ttyUSB0")
-        self.assertEqual(props["password"], main_mod.PLACEHOLDER_PASSWORD)
-        self.assertEqual(main_mod.parse_int(props, "logoffIntervalSeconds", 0), 540)
-        self.assertEqual(props["idleStartTime"], "02:10:00")
+        self.assertEqual(props["ecotrackerHost"], main_mod.PLACEHOLDER_HOST)
+        self.assertEqual(main_mod.parse_int(props, "pollIntervalSeconds", 0), 10)
+        self.assertEqual(main_mod.parse_int(props, "webPort", 0), 8080)
+        self.assertEqual(main_mod.parse_int(props, "historySampleSeconds", 0), 60)
 
 
 if __name__ == "__main__":

@@ -1,30 +1,15 @@
-# Copy this file to config.properties and fill in your own values.
-# config.properties contains your meter password - do NOT commit it to git.
+# Copy this file to config.properties and set your EcoTracker's IP address or hostname.
 
-# Serial port the optical probe is connected to
-port=/dev/ttyUSB0
+# IP address or hostname of your EcoTracker on the LAN (e.g. 192.168.1.50) - reachable at
+# http://<this>/v1/json. Find it in your router's DHCP client list, or the EcoTracker's
+# own app.
+ecotrackerHost=YOUR_ECOTRACKER_IP_OR_HOSTNAME_HERE
 
-# Baud rate - 9600 is standard for C12.18 optical probes
-baud=9600
+# How often to poll the EcoTracker (seconds). The EcoTracker itself only refreshes its
+# own reading roughly every 10s, so polling faster wouldn't get you anything newer.
+pollIntervalSeconds=10
 
-# Your meter's 20-character ASCII password/key
-password=YOUR_20_CHAR_ASCII_KEY_HERE
-
-# These match openHAB's own defaults - only change if you changed them there too
-username=OpenHAB
-userId=1
-
-# How often to poll the meter, and how often to log off & log back on (seconds)
-refreshIntervalSeconds=2
-logoffIntervalSeconds=540
-
-# Daily window during which the tool will NOT talk to the meter, to leave the
-# optical port free for the utility's own reader (matches openHAB's defaults)
-idleStartTime=02:10:00
-idleSeconds=480
-
-# ERROR, WARNING, INFO, DEBUG or TRACE. TRACE logs every frame on the wire and is
-# the equivalent of the Java version's -Dorg.slf4j.simpleLogger.defaultLogLevel.
+# ERROR, WARNING, INFO (default), DEBUG or TRACE.
 logLevel=INFO
 
 # Live-readings dashboard, served over plain HTTP with no authentication - visit
@@ -36,10 +21,9 @@ webPort=8080
 
 # History logging (powers the 24h/week/month/year charts on the dashboard). Stored in
 # a single SQLite file - no separate database server needed. One row is logged every
-# historySampleSeconds regardless of how often the meter itself is polled. Once a
-# calendar year is more than a year old (e.g. 2025 once 2027 starts), its per-minute
-# rows are automatically consolidated to 5-minute averages to keep the file small
-# long-term - see README.
+# historySampleSeconds regardless of how often the EcoTracker itself is polled. Once a
+# calendar year is more than a year old, its per-minute rows are automatically
+# consolidated to 5-minute averages to keep the file small long-term - see README.
 historyEnabled=true
 historyDbPath=history.sqlite3
 historySampleSeconds=60

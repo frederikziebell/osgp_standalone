@@ -1,1 +1,4 @@
-pyserial>=3.5
+# No third-party dependencies needed on this branch - EcoTrackerReader talks plain
+# HTTP/JSON via the standard library (urllib.request), and everything else (history,
+# dashboard, sysinfo) was already stdlib-only. This file is kept only so an existing
+# habit of "pip install -r requirements.txt" is a harmless no-op rather than an error.

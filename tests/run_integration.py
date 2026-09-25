@@ -1,48 +1,92 @@
-"""Runs main.py end-to-end against the simulated meter, then sends SIGINT to check the
-graceful logoff path. Run directly: python3 tests/run_integration.py"""
+"""Runs main.py end-to-end against a real local HTTP server standing in for an
+EcoTracker, then sends SIGINT to check the graceful shutdown path, and confirms the
+dashboard actually served data that came from the fake EcoTracker (not just that
+nothing crashed). Run directly: python3 tests/run_integration.py"""
 
+import http.server
+import json
 import os
 import signal
 import sys
 import threading
 import time
+import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 
-import fake_serial
+READING = {
+    "power": 1791, "powerAvg": 1788, "agePower": 4387,
+    "powerPhase1": 88, "powerPhase2": 120, "powerPhase3": 1582,
+    "energyCounterOut": 961283, "energyCounterIn": 5223683,
+    "rssi": -77, "ssid": "homewifi",
+}
 
-METER = fake_serial.FakeMeter(byte_order="little")
-fake_serial.install(METER)
+
+class _FakeEcoTrackerHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path != "/v1/json":
+            self.send_response(404)
+            self.end_headers()
+            return
+        body = json.dumps(READING).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt, *args):
+        pass  # keep test output focused on main.py's own logging
+
+
+fake_server = http.server.HTTPServer(("127.0.0.1", 0), _FakeEcoTrackerHandler)
+fake_server_thread = threading.Thread(target=fake_server.serve_forever, daemon=True)
+fake_server_thread.start()
+fake_host = "127.0.0.1:%d" % fake_server.server_port
 
 CONFIG = os.path.join(HERE, "integration.properties")
 with open(CONFIG, "w") as f:
-    f.write("port=/dev/fake\nbaud=9600\npassword=" + "K" * 20 + "\n"
-            "username=OpenHAB\nuserId=1\n"
-            "refreshIntervalSeconds=1\nlogoffIntervalSeconds=3\n"
-            "idleStartTime=02:10:00\nidleSeconds=480\nlogLevel=DEBUG\n")
+    f.write("ecotrackerHost=%s\npollIntervalSeconds=1\nlogLevel=DEBUG\n"
+            "webPort=18080\nhistorySampleSeconds=1\n" % fake_host)
 
 sys.argv = ["main.py", CONFIG]
 import main as main_mod
 
+# Filled in by the background thread below, asserted on only *after* main_mod.main()
+# has returned - an assert failing inside a background thread would just be printed
+# and swallowed, leaving the SIGINT never sent and the main thread hanging forever.
+captured = {}
 
-def interrupt_later():
-    time.sleep(6)
-    os.kill(os.getpid(), signal.SIGINT)
+
+def query_dashboard_then_interrupt():
+    try:
+        time.sleep(3)  # give main.py a couple of poll cycles against the fake server
+        with urllib.request.urlopen("http://127.0.0.1:18080/api/live", timeout=2) as resp:
+            captured["live"] = json.loads(resp.read())
+        with urllib.request.urlopen("http://127.0.0.1:18080/api/history?range=24h", timeout=2) as resp:
+            captured["history"] = json.loads(resp.read())
+    except Exception as e:
+        captured["error"] = repr(e)
+    finally:
+        os.kill(os.getpid(), signal.SIGINT)
 
 
-threading.Thread(target=interrupt_later, daemon=True).start()
+threading.Thread(target=query_dashboard_then_interrupt, daemon=True).start()
 main_mod.main()
 
+fake_server.shutdown()
 os.remove(CONFIG)
-reqs = METER.requests
-print("\n--- request sequence seen by the meter ---")
-print(" ".join("%02X" % r for r in reqs))
-assert reqs[:5] == [0x20, 0x61, 0x50, 0x51, 0x30], "session handshake wrong"
-assert reqs.count(0x3F) >= 2, "no table reads happened"
-assert reqs.count(0x52) >= 1, "no LOGOFF sent"
-assert reqs.count(0x21) >= 1, "no TERMINATE sent"
-assert reqs[-2:] == [0x52, 0x21], "did not end with logoff+terminate"
-assert reqs.count(0x51) >= 2, "session was not recycled after logoffIntervalSeconds"
+
+assert "error" not in captured, "failed to query the dashboard during the run: %s" % captured.get("error")
+live = captured.get("live")
+assert live is not None, "never got a response from /api/live"
+assert live["connected"] is True, "reader never reported a successful poll"
+assert live["power_w"] == 1791.0, "dashboard did not reflect the fake EcoTracker's reading"
+assert live["power_phase1_w"] == 88.0, "per-phase power missing from the live snapshot"
+assert live["energy_in_wh"] == 5223683.0, "cumulative energy missing from the live snapshot"
+history = captured.get("history")
+assert history is not None and len(history["points"]) >= 1, "no history was logged during the run"
+
 print("\nIntegration run OK")

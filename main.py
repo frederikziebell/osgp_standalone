@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """
-Entry point for the standalone OSGP smart meter reader.
+Entry point for the EcoTracker-backed history logger + dashboard.
+
+Polls an EcoTracker's own local HTTP API for live power readings - no serial port, no
+optical probe. EcoTracker firmware gained native support for reading certain OSGP
+meters directly, so this can run as a small service on any always-on Linux box on the
+same LAN as the EcoTracker, rather than a Raspberry Pi wired to the meter itself.
 
 Usage: python3 main.py [config.properties]
 """
@@ -10,18 +15,9 @@ import os
 import signal
 import sys
 
-try:
-    from meter_reader import OsgpMeterReader
-except ImportError as e:
-    if "serial" not in str(e):
-        raise
-    sys.stderr.write("pyserial is not installed.\n"
-                     "Install it with:  sudo apt install python3-serial\n"
-                     "             or:  %s -m pip install -r requirements.txt\n"
-                     % sys.executable)
-    sys.exit(1)
+from ecotracker_reader import EcoTrackerReader
 
-PLACEHOLDER_PASSWORD = "YOUR_20_CHAR_ASCII_KEY_HERE"
+PLACEHOLDER_HOST = "YOUR_ECOTRACKER_IP_OR_HOSTNAME_HERE"
 
 logger = logging.getLogger("Main")
 
@@ -30,8 +26,7 @@ def load_properties(path):
     """Reads a java.util.Properties-style 'key=value' file.
 
     Supports '#'/'!' comment lines, blank lines, ':' as an alternative separator and
-    CRLF line endings. Backslash escapes and line continuations (which Java supports but
-    this config never uses) are not handled.
+    CRLF line endings. Backslash escapes and line continuations are not handled.
     """
     props = {}
     with open(path, "r", encoding="utf-8") as f:
@@ -50,7 +45,7 @@ def load_properties(path):
             if sep < 0:
                 continue
             key = line[:sep].strip()
-            # Like Java, strip leading whitespace from the value but keep trailing.
+            # Strip leading whitespace from the value but keep trailing.
             value = line[sep + 1:].lstrip()
             props[key] = value
     return props
@@ -81,8 +76,8 @@ def main():
 
     if not os.access(config_path, os.R_OK):
         sys.stderr.write("Config file not found: %s\n" % os.path.abspath(config_path))
-        sys.stderr.write("Copy config.properties.example to %s and fill in your meter's "
-                         "password.\n" % config_path)
+        sys.stderr.write("Copy config.properties.example to %s and fill in your EcoTracker's "
+                         "IP address or hostname.\n" % config_path)
         sys.exit(1)
 
     try:
@@ -91,7 +86,6 @@ def main():
         sys.stderr.write("Could not read config file %s: %s\n" % (config_path, e))
         sys.exit(1)
 
-    # Equivalent of slf4j-simple's -Dorg.slf4j.simpleLogger.defaultLogLevel property.
     log_level = logging.getLevelName(props.get("logLevel", "INFO").strip().upper())
     if not isinstance(log_level, int):
         sys.stderr.write("Unknown logLevel '%s' - using INFO\n" % props.get("logLevel"))
@@ -99,19 +93,13 @@ def main():
     logging.basicConfig(stream=sys.stderr, level=log_level,
                         format="%(asctime)s %(levelname)-5s %(name)s - %(message)s")
 
-    port = require(props, "port", config_path)
-    password = require(props, "password", config_path)
-    if password == PLACEHOLDER_PASSWORD:
-        sys.stderr.write("Please edit %s and set your real meter password.\n" % config_path)
+    ecotracker_host = require(props, "ecotrackerHost", config_path)
+    if ecotracker_host == PLACEHOLDER_HOST:
+        sys.stderr.write("Please edit %s and set your EcoTracker's real IP address or "
+                         "hostname.\n" % config_path)
         sys.exit(1)
 
-    username = props.get("username", "OpenHAB")
-    baud = parse_int(props, "baud", 9600)
-    user_id = parse_int(props, "userId", 1)
-    refresh_interval_seconds = parse_int(props, "refreshIntervalSeconds", 2)
-    logoff_interval_seconds = parse_int(props, "logoffIntervalSeconds", 540)
-    idle_start_time = props.get("idleStartTime", "02:10:00")
-    idle_seconds = parse_int(props, "idleSeconds", 480)
+    poll_interval_seconds = parse_int(props, "pollIntervalSeconds", 10)
     web_enabled = props.get("webEnabled", "true").strip().lower() not in ("false", "0", "no")
     web_bind = props.get("webBind", "0.0.0.0").strip()
     web_port = parse_int(props, "webPort", 8080)
@@ -119,22 +107,14 @@ def main():
     history_db_path = props.get("historyDbPath", "history.sqlite3").strip()
     history_sample_seconds = parse_int(props, "historySampleSeconds", 60)
 
-    logger.info("Starting Standalone Smart Meter Reader (config: %s)...", config_path)
+    logger.info("Starting EcoTracker history logger + dashboard (config: %s)...", config_path)
 
-    try:
-        reader = OsgpMeterReader(port, baud, user_id, username, password,
-                                 refresh_interval_seconds, logoff_interval_seconds,
-                                 idle_start_time, idle_seconds)
-    except ValueError as e:
-        sys.stderr.write("Invalid setting in %s: %s\n" % (config_path, e))
-        sys.exit(1)
+    reader = EcoTrackerReader(ecotracker_host, poll_interval_seconds)
 
     def handle_signal(signum, _frame):
-        logger.info("Shutting down, logging off from meter... (signal %d)", signum)
+        logger.info("Shutting down... (signal %d)", signum)
         reader.request_stop()
 
-    # Replaces the JVM shutdown hook. Unlike the hook, this lets the main loop finish its
-    # cycle and run the logoff/terminate exchange before the process exits.
     signal.signal(signal.SIGINT, handle_signal)
     signal.signal(signal.SIGTERM, handle_signal)
 

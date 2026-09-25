@@ -1,27 +1,35 @@
-# OSGP standalone meter reader — Python port
+# EcoTracker-backed history logger + dashboard
 
-Python 3 port of the standalone Java tool, which itself ports the protocol logic from the
-openHAB `smartmeterosgp` binding. Same wire protocol, same defaults, same config file
-format — just no JVM.
+This branch replaces the Raspberry-Pi-plus-optical-probe setup on `main` with something
+much simpler: an [EcoTracker](https://www.ecotracker.de/) whose firmware gained native
+support for reading certain OSGP smart meters directly, over its own IR sensor. That
+means it can report your live meter readings itself, over plain HTTP on your LAN
+(`http://<ecotracker-ip>/v1/json`) - no separate device wired to the meter's optical
+port needed at all.
 
-## Install on a Raspberry Pi
+This tool polls that endpoint, logs the readings to a local SQLite history file, and
+serves the same kind of live-readings dashboard the `main` branch does - just as a
+small, standalone service that can run on *any* always-on Linux box on the same LAN as
+the EcoTracker (a Pi is one option, but no longer a requirement; nothing here talks to a
+serial port).
+
+## Install
 
 ```bash
-sudo apt install python3-serial      # or: python3 -m pip install -r requirements.txt
-sudo usermod -a -G dialout $USER     # needed once for /dev/ttyUSB0 access; log out and back in
 cp config.properties.example config.properties
-nano config.properties               # set your 20-character meter password
+nano config.properties               # set your EcoTracker's IP address or hostname
 ./run.sh
 ```
 
-`./run.sh` picks up `venv/bin/python3` if you'd rather use a virtualenv. You can also run
-it directly:
+No third-party dependencies - everything here, including talking to the EcoTracker, is
+just the Python standard library (`urllib.request` for the HTTP GET). `./run.sh` picks
+up `venv/bin/python3` if you'd rather use a virtualenv. You can also run it directly:
 
 ```bash
 python3 main.py config.properties
 ```
 
-Ctrl+C (or `systemctl stop`) triggers a clean LOGOFF/TERMINATE before exiting.
+Ctrl+C (or `systemctl stop`) shuts it down cleanly.
 
 ## Running as a service
 
@@ -30,7 +38,7 @@ To have it start on boot and restart on failure:
 ```bash
 sudo ./service.sh install          # generates and enables the systemd unit
 sudo ./service.sh start
-sudo ./service.sh status           # or: journalctl -u osgp-meter-reader -f
+sudo ./service.sh status           # or: journalctl -u ecotracker-reader -f
 sudo ./service.sh stop
 sudo ./service.sh restart
 sudo ./service.sh uninstall
@@ -45,16 +53,19 @@ installed.
 - To relocate or remove this checkout: `sudo ./service.sh uninstall` first, then
   move/delete the directory (and `install` again from the new location if needed).
 
-`install` refuses to run as root directly (use `sudo` from the account that's in the
-`dialout` group) and refuses to take over a service that's already installed pointing
-at a *different* checkout, so a stray second clone can't silently hijack it.
+`install` refuses to run as root directly (use `sudo` from a normal user account - no
+special group membership is needed, unlike the serial-port setup on `main`) and refuses
+to take over a service that's already installed pointing at a *different* checkout, so a
+stray second clone can't silently hijack it.
 
 ## Live dashboard
 
-The reader also serves a live-readings dashboard over plain HTTP. With the default
-config, visit `http://<pi-ip-or-hostname>:8080/` from any device on the same LAN to see
-current power, per-phase current/voltage and cumulative energy, refreshed every 2
-seconds.
+Served over plain HTTP with no authentication. With the default config, visit
+`http://<this-host>:8080/` from any device on the same LAN to see current total power,
+per-phase power, and cumulative energy in/out, refreshed every 2 seconds (the EcoTracker
+itself only refreshes its own reading roughly every 10s - see `pollIntervalSeconds`
+below - so the dashboard just re-displays the latest cached value between refreshes,
+without hammering the EcoTracker).
 
 It's built on Python's standard library only (no Flask etc.), so there's nothing extra
 to install. There's also no authentication — anyone who can reach the port can view live
@@ -62,13 +73,17 @@ readings — so either trust your LAN, set `webBind=127.0.0.1` and reach it over
 tunnel/VPN instead, or set `webEnabled=false` to turn it off entirely. See
 `config.properties.example` for the `web*` keys.
 
+The dashboard footer also shows the EcoTracker's own reported WiFi network and signal
+strength, and how old *its* underlying meter reading is (`agePower` in its API) - a
+separate freshness signal from our own poll succeeding, since the EcoTracker can keep
+answering HTTP requests with stale cached data if it loses contact with the meter itself.
+
 ### History and charts
 
 The dashboard also has a history chart (24h / week / month / year, switchable per
 metric) backed by a single SQLite file (`history.sqlite3` by default) — no separate
 database server. A row is logged once a minute (`historySampleSeconds`), independent of
-how often the meter itself is polled: logging every poll (every 2s by default) would be
-~15M rows/year for no real benefit, while once-a-minute is ~525k rows/year (tens of MB)
+how often the EcoTracker itself is polled: once-a-minute is ~525k rows/year (tens of MB)
 and every chart range query still comes back in well under a second, even after years of
 accumulated history — queries only ever scan the rows inside the requested window, not
 the whole table.
@@ -90,12 +105,13 @@ works without it).
 
 The dashboard also shows a small, muted CPU-load / memory / temperature readout next
 to the connection status dot — deliberately out of the way, since it's meant for
-spotting a problem (e.g. the Pi running hot in an enclosure), not for staring at.
-Numbers only turn orange/red if they cross a threshold (temp >70°C/80°C, load
-average > 1x/2x core count, memory >85%/95% used) — otherwise they stay small and
-grey. No dependency beyond the standard library: reads `/proc/meminfo`,
-`os.getloadavg()`, and `/sys/class/thermal/thermal_zone*/temp` (Linux/Raspberry Pi OS
-only).
+spotting a problem with the machine running this service (e.g. it running hot in an
+enclosure), not for staring at. Numbers only turn orange/red if they cross a threshold
+(temp >70°C/80°C, load average > 1x/2x core count, memory >85%/95% used) — otherwise
+they stay small and grey. No dependency beyond the standard library: reads
+`/proc/meminfo`, `os.getloadavg()`, and `/sys/class/thermal/thermal_zone*/temp`
+(Linux only - this is about the host this service runs on, unrelated to the
+EcoTracker's own WiFi info shown in the dashboard footer, above).
 
 A few more stats round it out:
 
@@ -107,88 +123,64 @@ A few more stats round it out:
   Omitted entirely on a wired connection. Turns orange below -70 dBm, red below -80 dBm.
 - **`db`** — the size of the history SQLite file on disk, so you can see storage growth
   (and confirm the yearly coarsening described above is actually keeping it bounded).
-- **Power supply status** — the Pi firmware only ever detects *under*-voltage (there's
-  no over-voltage/over-current signal to read). Uses `vcgencmd get_throttled` when
-  available (needs the `video` group, or root — `sudo usermod -a -G video $USER`), since
-  it distinguishes "under-voltage right now" from "under-voltage has happened since
-  boot," catching a brief power blip a 5-second poll would otherwise miss; falls back to
-  the kernel's own sysfs alarm (`in0_lcrit_alarm` under the `rpi_volt` hwmon device, no
-  extra group needed) if `vcgencmd` isn't usable, which only reports the current instant.
-  Shows plain "power OK" until either signals a problem.
+- **Power supply status** — on a Raspberry Pi, the firmware only ever detects
+  *under*-voltage (there's no over-voltage/over-current signal to read). Uses
+  `vcgencmd get_throttled` when available (needs the `video` group, or root —
+  `sudo usermod -a -G video $USER`), since it distinguishes "under-voltage right now"
+  from "under-voltage has happened since boot," catching a brief power blip a
+  5-second poll would otherwise miss; falls back to the kernel's own sysfs alarm
+  (`in0_lcrit_alarm` under the `rpi_volt` hwmon device, no extra group needed) if
+  `vcgencmd` isn't usable, which only reports the current instant. Shows plain "power
+  OK" until either signals a problem, and nothing at all on non-Pi hardware where
+  neither source exists.
 
 ## Files
 
-| File | Ported from |
+| File | Purpose |
 | --- | --- |
-| `main.py` | `Main.java` |
-| `meter_reader.py` | `OsgpMeterReader.java` |
-| `c1218.py` | `C1218Constants.java` |
-| `crc16.py` | `CRC16.java` |
-| `dashboard.py` | new — LAN live-readings dashboard |
-| `history.py` | new — SQLite history logging, coarsening, and chart queries |
-| `sysinfo.py` | new — CPU load / memory / temperature stats for the dashboard |
-| `service.sh` | new — systemd service install/start/stop/restart/uninstall |
-| `tests/` | new — see below |
+| `main.py` | Entry point - config parsing, wiring the reader/history/dashboard together |
+| `ecotracker_reader.py` | Polls the EcoTracker's `/v1/json` endpoint |
+| `dashboard.py` | LAN live-readings dashboard |
+| `history.py` | SQLite history logging, coarsening, and chart queries |
+| `sysinfo.py` | CPU load / memory / temperature / WiFi stats for the dashboard |
+| `service.sh` | systemd service install/start/stop/restart/uninstall |
+| `tests/` | see below |
+
+`meter_reader.py`, `c1218.py`, `crc16.py`, `tests/fake_serial.py` and
+`tests/test_port.py` are leftover from the `main` branch's OSGP-over-serial approach.
+Nothing on this branch imports them anymore - they're unused dead code, kept only
+because removing files needed explicit approval this session didn't have yet. Safe to
+delete if you don't need the serial-based approach as a fallback.
 
 ## Config
 
-Identical to the Java version's `config.properties`, plus one optional key:
+See `config.properties.example` for the full set of keys with explanations. The two
+that matter most:
 
-- `logLevel` — `ERROR`, `WARNING`, `INFO` (default), `DEBUG` or `TRACE`. This is the
-  equivalent of the Java version's `-Dorg.slf4j.simpleLogger.defaultLogLevel` system
-  property; `TRACE` logs every frame on the wire. Use it if the meter doesn't respond.
-
-## Deliberate differences from the Java version
-
-Everything on the wire is byte-for-byte identical. These are the only behavioural changes,
-all of them in the "the Java version would have crashed or misbehaved here" category:
-
-1. **Truncated replies no longer kill the process.** Java's `ByteBuffer` throws an
-   unchecked `BufferUnderflowException` if a reply is shorter than the parser expects,
-   which would take down the whole program. Here it raises `BufferUnderflow`, which is
-   caught, logged as a warning, and treated as a failed read cycle. A frame shorter than
-   its 6-byte header is NACKed instead of parsed from garbage.
-2. **Shutdown actually completes the logoff.** Java's shutdown hook sets the stop flag and
-   returns, after which the JVM may exit while the main thread is still inside a
-   `Thread.sleep`, skipping the `finally` block that logs off. Here `SIGINT`/`SIGTERM` set
-   a `threading.Event` that also interrupts the long between-poll sleeps, so the
-   LOGOFF/TERMINATE exchange reliably runs. The short in-protocol delays (10/20/80 ms) are
-   deliberately *not* interruptible, so a shutdown can't cut a frame exchange in half.
-3. **Session age uses a monotonic clock** instead of wall-clock time, so an NTP step can't
-   make the session look hours old (or never expire).
-4. **`idleStartTime` is parsed once at startup**, so a malformed value is reported
-   immediately rather than throwing on the first poll cycle.
-5. `logLevel` in the config file, as described above.
-
-Two Java quirks were kept on purpose because they're part of the behaviour that's already
-confirmed working against a real meter:
-
-- The received-frame payload is taken as `frame[6:len(frame)-2]` rather than
-  `frame[6:6+declared_length]`. These are the same for a well-formed frame.
-- Table 28's declared length is read big-endian, before the meter's own byte order from
-  Table 0 is applied to the value fields.
+- `ecotrackerHost` — your EcoTracker's IP address or hostname on the LAN.
+- `pollIntervalSeconds` (default `10`) — how often to poll it. The EcoTracker only
+  refreshes its own reading about every 10s, so polling faster doesn't get you
+  anything newer, just more identical requests.
 
 ## Tests
 
-No hardware or `pyserial` needed — the suite injects a fake `serial` module backed by a
-simulated C12.18 meter.
-
 ```bash
-python3 tests/test_port.py        # 25 unit tests
-python3 tests/run_integration.py  # full session against the simulated meter (~7s)
+python3 tests/test_ecotracker_reader.py   # unit tests, mocked HTTP responses
+python3 tests/test_history.py             # SQLite history logging/coarsening/queries
+python3 tests/run_integration.py          # full run against a real local fake EcoTracker server
 ```
 
-Coverage includes the CRC-16/X-25 check value, exact request-payload bytes for
-NEGOTIATE/LOGON/SECURITY/READ/READ-PARTIAL, the control-byte toggle, NACK-and-retry on a
-bad CRC, multi-packet reassembly, both meter byte orders, the midnight-wrapping idle
-window, and `.properties` parsing. `tests/test_history.py` covers the SQLite history
-logging, bucketed queries, and the year-coarsening logic the same way.
+The integration test starts a real `http.server` on localhost standing in for the
+EcoTracker, runs `main.py` against it end-to-end, queries the dashboard's own
+`/api/live` and `/api/history` endpoints mid-run to confirm the data actually came from
+the fake server (not just that nothing crashed), then sends SIGINT to check the clean
+shutdown path.
 
 Nothing runs these automatically on its own — there's no CI and no build step (this
 isn't a package with an install/build process; it's just scripts run directly). A
-tracked pre-commit hook is included (`githooks/pre-commit`) that runs all three before
-each commit and blocks it on failure; since git doesn't read hooks from a tracked
-directory by default, opt in once per clone with:
+tracked pre-commit hook is included (`githooks/pre-commit`) that runs the test suite
+before each commit and blocks it on failure; since git doesn't read hooks from a
+tracked directory by default, opt in once per clone with:
 
 ```bash
 git config core.hooksPath githooks

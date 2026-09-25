@@ -21,21 +21,17 @@ from datetime import date, datetime
 
 logger = logging.getLogger("History")
 
-# Keep in sync with the keys OsgpMeterReader.get_snapshot() populates from Table 28/23 -
-# these are the only fields actually persisted (not 'connected'/'last_update' bookkeeping).
+# Keep in sync with the keys EcoTrackerReader.get_snapshot() populates from the
+# EcoTracker's /v1/json response - these are the only fields actually persisted (not
+# 'connected'/'last_update'/'age_power_ms'/'rssi_dbm'/'ssid' bookkeeping/diagnostics).
 HISTORY_FIELDS = [
-    "fwd_active_power_w",
-    "rev_active_power_w",
-    "import_reactive_var",
-    "export_reactive_var",
-    "l1_current_a",
-    "l2_current_a",
-    "l3_current_a",
-    "l1_voltage_v",
-    "l2_voltage_v",
-    "l3_voltage_v",
-    "fwd_active_energy_wh",
-    "rev_active_energy_wh",
+    "power_w",
+    "power_avg_w",
+    "power_phase1_w",
+    "power_phase2_w",
+    "power_phase3_w",
+    "energy_in_wh",
+    "energy_out_wh",
 ]
 
 # name -> (lookback seconds, bucket size seconds). Bucket sizes are chosen so each

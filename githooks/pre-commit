@@ -16,6 +16,10 @@ fi
 
 echo "pre-commit: running tests..."
 
+# test_port.py/fake_serial.py still test the now-unused OSGP serial-protocol code
+# (meter_reader.py/c1218.py/crc16.py) - main.py no longer imports any of it on this
+# branch (superseded by ecotracker_reader.py), but the files themselves are still here
+# and still pass, so keep running it rather than leaving it silently un-run.
 if ! "$PYTHON" tests/test_port.py; then
     echo "pre-commit: unit tests failed - commit aborted." >&2
     exit 1
@@ -23,6 +27,11 @@ fi
 
 if ! "$PYTHON" tests/test_history.py; then
     echo "pre-commit: history tests failed - commit aborted." >&2
+    exit 1
+fi
+
+if ! "$PYTHON" tests/test_ecotracker_reader.py; then
+    echo "pre-commit: EcoTracker reader tests failed - commit aborted." >&2
     exit 1
 fi
 

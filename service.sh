@@ -15,9 +15,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-SERVICE_NAME="osgp-meter-reader"
+SERVICE_NAME="ecotracker-reader"
 UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
-PLACEHOLDER_PASSWORD="YOUR_20_CHAR_ASCII_KEY_HERE"
+PLACEHOLDER_HOST="YOUR_ECOTRACKER_IP_OR_HOSTNAME_HERE"
 
 usage() {
     echo "Usage: sudo $0 install [config-file]"
@@ -35,7 +35,7 @@ require_root() {
 
 require_systemd() {
     if ! command -v systemctl >/dev/null 2>&1; then
-        echo "systemctl not found - this installer needs a systemd-based Linux (e.g. Raspberry Pi OS)." >&2
+        echo "systemctl not found - this installer needs a systemd-based Linux." >&2
         exit 1
     fi
 }
@@ -57,28 +57,21 @@ cmd_install() {
             echo "No $config_path found - copying config.properties.example -> $config_path"
             cp "$SCRIPT_DIR/config.properties.example" "$config_path"
         fi
-        echo "Edit $config_path and set your meter's password, then run 'sudo $0 install' again."
+        echo "Edit $config_path and set your EcoTracker's IP address or hostname, then run 'sudo $0 install' again."
         exit 1
     fi
-    if grep -q "$PLACEHOLDER_PASSWORD" "$config_path"; then
-        echo "Please edit $config_path and set your real meter password before installing the service."
+    if grep -q "$PLACEHOLDER_HOST" "$config_path"; then
+        echo "Please edit $config_path and set your EcoTracker's real IP address or hostname before installing the service."
         exit 1
     fi
 
-    # Run as the user who invoked sudo, not root - the reader only needs 'dialout'
-    # group membership for /dev/ttyUSB0, and running arbitrary serial protocol code
-    # as root is an unnecessary privilege.
+    # Run as the user who invoked sudo, not root - this only needs outbound network
+    # access to the EcoTracker, no elevated privileges of any kind.
     local run_user="${SUDO_USER:-}"
     if [[ -z "$run_user" || "$run_user" == "root" ]]; then
-        echo "Run this via 'sudo' from the normal user account that should own the process" >&2
-        echo "(the one already added to the 'dialout' group), not directly as root." >&2
+        echo "Run this via 'sudo' from the normal user account that should own the process," >&2
+        echo "not directly as root." >&2
         exit 1
-    fi
-    if ! id -nG "$run_user" 2>/dev/null | grep -qw dialout; then
-        echo "Warning: user '$run_user' is not in the 'dialout' group yet - the service will"
-        echo "fail to open the serial port until you run:"
-        echo "  sudo usermod -a -G dialout $run_user"
-        echo "and log '$run_user' out and back in (or reboot)."
     fi
 
     if [[ -f "$UNIT_PATH" ]]; then
@@ -95,7 +88,7 @@ cmd_install() {
 
     cat > "$UNIT_PATH" <<EOF
 [Unit]
-Description=OSGP standalone smart meter reader
+Description=EcoTracker history logger + dashboard
 After=network.target
 
 [Service]
