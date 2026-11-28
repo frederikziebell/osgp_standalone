@@ -6,8 +6,10 @@ nothing crashed). Run directly: python3 tests/run_integration.py"""
 import http.server
 import json
 import os
+import shutil
 import signal
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -46,10 +48,16 @@ fake_server_thread = threading.Thread(target=fake_server.serve_forever, daemon=T
 fake_server_thread.start()
 fake_host = "127.0.0.1:%d" % fake_server.server_port
 
-CONFIG = os.path.join(HERE, "integration.properties")
+# Everything the run writes goes into a throwaway directory - in particular the history
+# database, which would otherwise default to history.sqlite3 in the working directory and
+# mix fake readings into a real one sitting there.
+WORK_DIR = tempfile.mkdtemp(prefix="integration-")
+CONFIG = os.path.join(WORK_DIR, "integration.properties")
+HISTORY_DB = os.path.join(WORK_DIR, "history.sqlite3")
 with open(CONFIG, "w") as f:
     f.write("ecotrackerHost=%s\npollIntervalSeconds=1\nlogLevel=DEBUG\n"
-            "webPort=18080\nhistorySampleSeconds=1\n" % fake_host)
+            "webPort=18080\nhistorySampleSeconds=1\nhistoryDbPath=%s\n"
+            % (fake_host, HISTORY_DB))
 
 sys.argv = ["main.py", CONFIG]
 import main as main_mod
@@ -77,7 +85,8 @@ threading.Thread(target=query_dashboard_then_interrupt, daemon=True).start()
 main_mod.main()
 
 fake_server.shutdown()
-os.remove(CONFIG)
+history_db_written = os.path.exists(HISTORY_DB)
+shutil.rmtree(WORK_DIR)
 
 assert "error" not in captured, "failed to query the dashboard during the run: %s" % captured.get("error")
 live = captured.get("live")
@@ -88,5 +97,6 @@ assert live["power_phase1_w"] == 88.0, "per-phase power missing from the live sn
 assert live["energy_in_wh"] == 5223683.0, "cumulative energy missing from the live snapshot"
 history = captured.get("history")
 assert history is not None and len(history["points"]) >= 1, "no history was logged during the run"
+assert history_db_written, "history was not logged to the configured historyDbPath"
 
 print("\nIntegration run OK")
