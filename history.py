@@ -13,11 +13,12 @@ Design (see README for the full rationale):
    coarsen_log so it's safe to check on every startup/day without redoing work.
 """
 
+import bisect
 import logging
 import sqlite3
 import threading
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 logger = logging.getLogger("History")
 
@@ -127,6 +128,120 @@ def query_range_preset(db_path, range_name, now=None):
         "bucket_seconds": bucket_seconds,
         "points": query_history(db_path, since_ts, until_ts, bucket_seconds),
     }
+
+
+# Bar-chart views: name -> (bar period, number of bars). Bars line up with the local
+# clock (whole hours, 00/04/08/... for 4h, midnight for days, Monday midnight for weeks),
+# so a "day" bar really is that calendar day, not a 24h window shifted by the UTC offset.
+BAR_PRESETS = {
+    "24h": ("hour", 24),
+    "week": ("4h", 42),
+    "month": ("day", 30),
+    "year": ("week", 52),
+}
+
+POWER_FIELDS = [f for f in HISTORY_FIELDS if not f.startswith("energy_")]
+ENERGY_FIELDS = [f for f in HISTORY_FIELDS if f.startswith("energy_")]
+
+
+def _bar_starts(period, count, now):
+    """Start timestamps of the last `count` bars, oldest first, plus the end of the
+    current (still running) one - so bar i spans [result[i], result[i + 1])."""
+    if period == "hour":
+        # Hours are stepped in epoch time, not local wall-clock time, so the DST
+        # changeover hour doesn't come out as a duplicate or a gap. Assumes the local
+        # UTC offset is a whole number of hours, like every European zone.
+        current = int(now) // 3600 * 3600
+        return [current + 3600 * i for i in range(-count + 1, 2)]
+    local_now = datetime.fromtimestamp(now)
+    day_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+    if period == "4h":
+        current = day_start.replace(hour=local_now.hour // 4 * 4)
+        step = timedelta(hours=4)
+    elif period == "day":
+        current, step = day_start, timedelta(days=1)
+    elif period == "week":
+        current, step = day_start - timedelta(days=local_now.weekday()), timedelta(days=7)
+    else:
+        raise ValueError("unknown bar period: %r" % period)
+    # Naive local datetimes, converted one by one, so a day spanning a DST change is
+    # 23 or 25 hours long instead of the bars drifting off midnight.
+    return [int((current + step * i).timestamp()) for i in range(-count + 1, 2)]
+
+
+def query_bars(db_path, range_name, now=None):
+    """Bar-chart summary for one of BAR_PRESETS: per bar, the average of each power field
+    and the energy used (Wh) according to each energy counter. A bar with no readings, or
+    a field with only NULLs in it, gets None for that field."""
+    preset = BAR_PRESETS.get(range_name)
+    if preset is None:
+        return None
+    period, count = preset
+    now = int(now if now is not None else time.time())
+    starts = _bar_starts(period, count, now)
+    since_ts, until_ts = starts[0], starts[-1]
+
+    # Pre-aggregate to hours in SQL (a year is ~8.8k hours instead of ~525k rows), then
+    # fold the hours into bars here. Every bar boundary is a whole local hour, so no hour
+    # straddles two bars. Sums and counts rather than averages, so hours with fewer
+    # readings (e.g. after an outage) are weighted correctly within a bar.
+    select = ", ".join(
+        ["SUM(%s), COUNT(%s)" % (f, f) for f in POWER_FIELDS]
+        + ["MIN(%s), MAX(%s)" % (f, f) for f in ENERGY_FIELDS])
+    con = _connect(db_path)
+    try:
+        hours = con.execute(
+            "SELECT (ts - ts % 3600) AS hour_ts, " + select + " FROM readings "
+            "WHERE ts >= ? AND ts < ? GROUP BY hour_ts ORDER BY hour_ts",
+            (since_ts, until_ts),
+        ).fetchall()
+        # Each energy counter's last reading before the window, so the first bar's
+        # consumption is measured from there rather than from its own first reading.
+        previous_energy = {
+            f: (con.execute(
+                "SELECT %s FROM readings WHERE ts < ? AND %s IS NOT NULL "
+                "ORDER BY ts DESC LIMIT 1" % (f, f), (since_ts,)).fetchone() or [None])[0]
+            for f in ENERGY_FIELDS
+        }
+    finally:
+        con.close()
+
+    bars = [{"start_ts": starts[i], "end_ts": starts[i + 1], "_power": {}, "_energy": {}}
+            for i in range(count)]
+    for row in hours:
+        index = bisect.bisect_right(starts, row[0]) - 1
+        if not 0 <= index < count:
+            continue
+        bar = bars[index]
+        col = 1
+        for f in POWER_FIELDS:
+            total, n = row[col], row[col + 1]
+            col += 2
+            if n:
+                acc = bar["_power"].setdefault(f, [0.0, 0])
+                acc[0] += total
+                acc[1] += n
+        for f in ENERGY_FIELDS:
+            low, high = row[col], row[col + 1]
+            col += 2
+            if high is not None:
+                acc = bar["_energy"].setdefault(f, [low, high])
+                acc[0], acc[1] = min(acc[0], low), max(acc[1], high)
+
+    for bar in bars:
+        power, energy = bar.pop("_power"), bar.pop("_energy")
+        for f in POWER_FIELDS:
+            bar[f] = power[f][0] / power[f][1] if f in power else None
+        for f in ENERGY_FIELDS:
+            if f not in energy:
+                bar[f] = None
+                continue
+            low, high = energy[f]
+            # The counter only goes up, so its maximum is the bar's last reading.
+            reference = previous_energy[f] if previous_energy[f] is not None else low
+            bar[f] = max(high - reference, 0.0)
+            previous_energy[f] = high
+    return {"range": range_name, "period": period, "bars": bars}
 
 
 def coarsen_year(db_path, year):

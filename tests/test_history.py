@@ -1,6 +1,7 @@
 import os
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime
 
@@ -129,6 +130,91 @@ class TestCoarsening(HistoryTestCase):
         result = history.maybe_coarsen_old_years(self.db_path, now=datetime(2027, 1, 1))
         self.assertEqual(result, 2025)  # marked as checked, even though there was nothing to do
         self.assertEqual(history.query_history(self.db_path, 0, 2_000_000_000, 3600), [])
+
+
+class TestBars(HistoryTestCase):
+    """Bars follow the local clock, so these pin the timezone to one with DST."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "Europe/Berlin"
+        time.tzset()
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._old_tz is None:
+            del os.environ["TZ"]
+        else:
+            os.environ["TZ"] = cls._old_tz
+        time.tzset()
+
+    def _local(self, *args):
+        return int(datetime(*args).timestamp())
+
+    def _insert(self, ts, power, energy_in, energy_out=0.0):
+        snapshot = {f: float(power) for f in history.POWER_FIELDS}
+        snapshot.update(energy_in_wh=float(energy_in), energy_out_wh=float(energy_out))
+        history.insert_reading(self.db_path, snapshot, now=ts)
+
+    def test_unknown_range(self):
+        self.assertIsNone(history.query_bars(self.db_path, "decade"))
+
+    def test_bar_counts_and_local_alignment(self):
+        now = self._local(2026, 11, 26, 14, 37)  # a Thursday
+        expected_last_start = {
+            "24h": self._local(2026, 11, 26, 14),
+            "week": self._local(2026, 11, 26, 12),
+            "month": self._local(2026, 11, 26),
+            "year": self._local(2026, 11, 23),  # Monday
+        }
+        for name, (_, count) in history.BAR_PRESETS.items():
+            bars = history.query_bars(self.db_path, name, now=now)["bars"]
+            self.assertEqual(len(bars), count, name)
+            self.assertEqual(bars[-1]["start_ts"], expected_last_start[name], name)
+            self.assertGreater(bars[-1]["end_ts"], now, name)
+            for a, b in zip(bars, bars[1:]):
+                self.assertEqual(a["end_ts"], b["start_ts"], name)
+
+    def test_day_bars_follow_dst(self):
+        # 2026-10-25 is the day Europe/Berlin falls back: 25 hours long.
+        now = self._local(2026, 10, 26, 12)
+        bars = history.query_bars(self.db_path, "month", now=now)["bars"]
+        dst_day = [b for b in bars if b["start_ts"] == self._local(2026, 10, 25)][0]
+        self.assertEqual(dst_day["end_ts"] - dst_day["start_ts"], 25 * 3600)
+
+    def test_hour_bars_average_power_and_sum_energy(self):
+        hour = self._local(2026, 11, 26, 10)
+        self._insert(hour - 60, 999, 1000)  # before the window: the energy baseline
+        for i in range(60):
+            self._insert(hour + 3600 * 13 + 60 * i, 100 if i < 30 else 300, 1010 + i)
+        bars = history.query_bars(self.db_path, "24h", now=hour + 3600 * 23 + 1)["bars"]
+        self.assertEqual(bars[0]["start_ts"], hour)
+        self.assertIsNone(bars[0]["power_w"])
+        self.assertIsNone(bars[0]["energy_in_wh"])
+        bar = bars[13]
+        self.assertAlmostEqual(bar["power_w"], 200.0)
+        # Measured from the last reading before the window, not the bar's first one.
+        self.assertEqual(bar["energy_in_wh"], 1069 - 1000)
+        self.assertEqual(bar["energy_out_wh"], 0.0)
+
+    def test_energy_spans_bar_boundaries(self):
+        day = self._local(2026, 11, 20)
+        for hour, energy in ((10, 100), (11, 150), (34, 400), (35, 410)):
+            self._insert(day + 3600 * hour, 0, energy)
+        bars = history.query_bars(self.db_path, "month", now=day + 3600 * 36)["bars"]
+        by_start = {b["start_ts"]: b for b in bars}
+        self.assertEqual(by_start[day]["energy_in_wh"], 50)  # first reading is the baseline
+        self.assertEqual(by_start[day + 86400]["energy_in_wh"], 410 - 150)
+
+    def test_null_fields_are_ignored(self):
+        hour = self._local(2026, 11, 26, 10)
+        self._insert(hour, 100, 1000)
+        history.insert_reading(self.db_path, {"power_w": None, "energy_in_wh": None,
+                                              "power_phase1_w": 5.0}, now=hour + 60)
+        bars = history.query_bars(self.db_path, "24h", now=hour + 120)["bars"]
+        self.assertAlmostEqual(bars[-1]["power_w"], 100.0)
+        self.assertAlmostEqual(bars[-1]["power_phase1_w"], 52.5)
 
 
 if __name__ == "__main__":

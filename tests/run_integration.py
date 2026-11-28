@@ -75,6 +75,8 @@ def query_dashboard_then_interrupt():
             captured["live"] = json.loads(resp.read())
         with urllib.request.urlopen("http://127.0.0.1:18080/api/history?range=24h", timeout=2) as resp:
             captured["history"] = json.loads(resp.read())
+        with urllib.request.urlopen("http://127.0.0.1:18080/api/history?range=24h&mode=bars", timeout=2) as resp:
+            captured["bars"] = json.loads(resp.read())
     except Exception as e:
         captured["error"] = repr(e)
     finally:
@@ -97,6 +99,9 @@ assert live["power_phase1_w"] == 88.0, "per-phase power missing from the live sn
 assert live["energy_in_wh"] == 5223683.0, "cumulative energy missing from the live snapshot"
 history = captured.get("history")
 assert history is not None and len(history["points"]) >= 1, "no history was logged during the run"
+bars = captured.get("bars")
+assert bars is not None and len(bars["bars"]) == 24, "bar-chart history missing"
+assert bars["bars"][-1]["power_w"] == 1791.0, "current hour's bar doesn't reflect the logged readings"
 assert history_db_written, "history was not logged to the configured historyDbPath"
 
 print("\nIntegration run OK")

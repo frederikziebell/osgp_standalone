@@ -14,7 +14,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from history import RANGE_PRESETS, query_range_preset
+from history import RANGE_PRESETS, query_bars, query_range_preset
 from sysinfo import get_system_stats
 
 logger = logging.getLogger("Dashboard")
@@ -129,6 +129,7 @@ DASHBOARD_HTML = """<!doctype html>
     font: inherit; font-size: 13px; color: var(--text); background: var(--page);
     border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px;
   }
+  .chart-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
   .range-buttons { display: flex; gap: 4px; }
   .range-buttons button {
     font: inherit; font-size: 13px; color: var(--text-2); background: transparent;
@@ -141,6 +142,9 @@ DASHBOARD_HTML = """<!doctype html>
   .chart-axis-label { fill: var(--muted); font-size: 11px; }
   .chart-line { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
   .chart-area { fill: var(--accent); opacity: 0.10; }
+  .chart-bar { fill: var(--accent); opacity: 0.75; }
+  .chart-bar.hover { opacity: 1; }
+  .chart-zero { stroke: var(--muted); stroke-width: 1; }
   .chart-crosshair { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; }
   .chart-dot { fill: var(--accent); stroke: var(--surface); stroke-width: 2; }
   .chart-empty { fill: var(--muted); font-size: 13px; }
@@ -186,11 +190,17 @@ DASHBOARD_HTML = """<!doctype html>
   <div class="chart-card">
     <div class="chart-controls">
       <select id="metric-select"></select>
-      <div class="range-buttons" id="range-buttons">
-        <button data-range="24h" class="active">24h</button>
-        <button data-range="week">Week</button>
-        <button data-range="month">Month</button>
-        <button data-range="year">Year</button>
+      <div class="chart-buttons">
+        <div class="range-buttons" id="mode-buttons">
+          <button data-mode="line" class="active">Line</button>
+          <button data-mode="bars">Bars</button>
+        </div>
+        <div class="range-buttons" id="range-buttons">
+          <button data-range="24h" class="active">24h</button>
+          <button data-range="week">Week</button>
+          <button data-range="month">Month</button>
+          <button data-range="year">Year</button>
+        </div>
       </div>
     </div>
     <div class="chart-svg-wrap" id="chart-wrap">
@@ -354,7 +364,7 @@ pollSystem();
 setInterval(pollSystem, 5000);
 
 // ---------------------------------------------------------------------
-// History chart - hand-drawn SVG line chart, no charting library needed.
+// History chart - hand-drawn SVG line or bar chart, no charting library needed.
 // ---------------------------------------------------------------------
 
 const METRICS = [
@@ -376,6 +386,7 @@ for (const m of METRICS) {
 }
 
 let currentRange = "24h";
+let currentMode = "line";
 let currentHistory = null;
 
 function rangeLabel(range, ts) {
@@ -386,14 +397,52 @@ function rangeLabel(range, ts) {
   return d.toLocaleDateString([], { month: "short", day: "numeric" });
 }
 
-async function loadHistory() {
-  try {
-    const res = await fetch("/api/history?range=" + encodeURIComponent(currentRange), { cache: "no-store" });
-    if (!res.ok) { currentHistory = null; drawChart(); return; }
-    currentHistory = await res.json();
-  } catch (e) {
-    currentHistory = null;
+// Bars summarize a period: average power, but energy *used* in it (the server already
+// turned the cumulative counters into per-bar consumption) - shown in kWh, since a week's
+// worth reads badly as tens of thousands of Wh.
+function barMetric(metric) {
+  if (!metric.field.startsWith("energy_")) return metric;
+  return { ...metric, unit: "kWh", digits: currentRange === "24h" ? 2 : 1, integer: false,
+           scale: 0.001 };
+}
+
+function barLabel(period, ts) {
+  const d = new Date(ts * 1000);
+  const time = { hour: "2-digit", minute: "2-digit" };
+  if (period === "hour") return d.toLocaleTimeString([], time);
+  if (period === "4h") return d.toLocaleDateString([], { weekday: "short" }) + " " + d.toLocaleTimeString([], time);
+  return d.toLocaleDateString([], { month: "short", day: "numeric" });
+}
+
+function barTooltipTime(period, bar) {
+  const start = new Date(bar.start_ts * 1000), end = new Date(bar.end_ts * 1000);
+  const time = { hour: "2-digit", minute: "2-digit" };
+  if (period === "hour" || period === "4h") {
+    return start.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" }) + ", " +
+      start.toLocaleTimeString([], time) + "–" + end.toLocaleTimeString([], time);
   }
+  const date = { weekday: "short", month: "short", day: "numeric" };
+  if (period === "day") return start.toLocaleDateString([], { ...date, year: "numeric" });
+  const last = new Date(end.getTime() - 1);
+  return start.toLocaleDateString([], date) + " – " + last.toLocaleDateString([], { ...date, year: "numeric" });
+}
+
+// Counts requests so a slow response for a range/mode the user has already switched away
+// from can't land after (and overwrite) the one they actually asked for last.
+let historyRequestSeq = 0;
+
+async function loadHistory() {
+  const seq = ++historyRequestSeq;
+  let result = null;
+  try {
+    const res = await fetch("/api/history?range=" + encodeURIComponent(currentRange) +
+                            "&mode=" + currentMode, { cache: "no-store" });
+    if (res.ok) result = await res.json();
+  } catch (e) {
+    result = null;
+  }
+  if (seq !== historyRequestSeq) return;
+  currentHistory = result;
   drawChart();
 }
 
@@ -432,8 +481,79 @@ function niceAxisTicks(dataMin, dataMax, targetTicks, integerOnly) {
   return { min, max, step, decimals };
 }
 
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+function svgAdder(svg) {
+  return (tag, attrs) => {
+    const el = document.createElementNS(SVG_NS, tag);
+    for (const k in attrs) el.setAttribute(k, attrs[k]);
+    svg.appendChild(el);
+    return el;
+  };
+}
+
+function drawEmpty(add, W, H) {
+  add("text", { x: W / 2, y: H / 2, "text-anchor": "middle", class: "chart-empty" })
+    .textContent = "Not enough history yet for this view";
+}
+
+// Horizontal gridlines + y-axis labels, at the "nice" step from niceAxisTicks - so the
+// gap between any two labels is always a round number (e.g. steps of 500, not 405.8).
+function drawYAxis(add, axis, yScale, x1, x2, unit) {
+  const tickCount = Math.round((axis.max - axis.min) / axis.step);
+  for (let i = 0; i <= tickCount; i++) {
+    const y = axis.min + i * axis.step;
+    const yPix = yScale(y);
+    add("line", { x1, x2, y1: yPix, y2: yPix, class: "chart-gridline" });
+    add("text", { x: x1 - 8, y: yPix + 4, "text-anchor": "end", class: "chart-axis-label" })
+      .textContent = fmt(y, axis.decimals) + " " + unit;
+  }
+}
+
+function showTooltip(svg, W, H, xPix, yPix, html) {
+  const tooltip = document.getElementById("chart-tooltip");
+  const wrapRect = document.getElementById("chart-wrap").getBoundingClientRect();
+  const svgRect = svg.getBoundingClientRect();
+  tooltip.style.left = (svgRect.left - wrapRect.left + (xPix / W) * svgRect.width) + "px";
+  tooltip.style.top = (svgRect.top - wrapRect.top + (yPix / H) * svgRect.height) + "px";
+  tooltip.innerHTML = html;
+  tooltip.hidden = false;
+}
+
+function hideTooltip() {
+  document.getElementById("chart-tooltip").hidden = true;
+}
+
+// Mouse and touch scrubbing over the plot area. Touch: without preventDefault, a
+// horizontal drag over the chart gets claimed by the browser as a page-scroll/pan
+// gesture, so only a single stationary tap ever registered - no dragging-to-scrub like
+// on desktop. { passive: false } is required for preventDefault to have any effect on a
+// touch listener. touch-action: none on .chart-svg-wrap (above) reinforces the same
+// intent declaratively, since some browsers decide "is this a scroll" before JS runs.
+function attachScrub(hitRect, onMove, onLeave) {
+  hitRect.addEventListener("mousemove", (ev) => onMove(ev.clientX));
+  hitRect.addEventListener("mouseleave", onLeave);
+  const onTouch = (ev) => { onMove(ev.touches[0].clientX); ev.preventDefault(); };
+  hitRect.addEventListener("touchstart", onTouch, { passive: false });
+  hitRect.addEventListener("touchmove", onTouch, { passive: false });
+  hitRect.addEventListener("touchend", onLeave);
+  hitRect.addEventListener("touchcancel", onLeave);
+}
+
+// Pointer position -> fraction across the plot area. The plot only spans [padL, W-padR]
+// in SVG user units, not the full [0, W] of the element - map against that same range,
+// clamped, or the hover position drifts away from the actual pointer (worse the narrower
+// the chart, since the axis-label margins are a bigger share of the total width).
+function pointerFraction(svg, clientX, padL, plotW) {
+  const plotX = clientX - svg.getBoundingClientRect().left;
+  return Math.max(0, Math.min(1, (plotX - padL) / plotW));
+}
+
 function drawChart() {
   const svg = document.getElementById("chart-svg");
+  // A mode switch redraws before the matching data has arrived - keep showing the old
+  // chart until it does, instead of flashing the "no data" message.
+  if (currentHistory && (currentMode === "bars") !== ("bars" in currentHistory)) return;
   // Match the viewBox to the actual rendered width instead of a fixed 800 - with
   // preserveAspectRatio="none", a fixed viewBox gets non-uniformly stretched/squeezed
   // to fit whatever box the CSS actually gives it, which distorts strokes and (most
@@ -444,21 +564,18 @@ function drawChart() {
   const padL = 58, padR = 10, padT = 14, padB = 24;
   svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
   svg.innerHTML = "";
+  hideTooltip();
 
   const metric = METRICS.find(m => m.field === metricSelect.value) || METRICS[0];
+  const geometry = { svg, add: svgAdder(svg), W, H, padL, padR, padT, padB };
+  if (currentMode === "bars") drawBars(geometry, barMetric(metric));
+  else drawLine(geometry, metric);
+}
+
+function drawLine({ svg, add, W, H, padL, padR, padT, padB }, metric) {
   const points = (currentHistory && currentHistory.points || [])
     .filter(p => p[metric.field] !== null && p[metric.field] !== undefined);
-
-  if (!currentHistory || points.length < 2) {
-    const text = document.createElementNS("http://www.w3.org/2000/svg", "text");
-    text.setAttribute("x", W / 2);
-    text.setAttribute("y", H / 2);
-    text.setAttribute("text-anchor", "middle");
-    text.setAttribute("class", "chart-empty");
-    text.textContent = "Not enough history yet for this view";
-    svg.appendChild(text);
-    return;
-  }
+  if (points.length < 2) { drawEmpty(add, W, H); return; }
 
   const xs = points.map(p => p.bucket_ts);
   const ys = points.map(p => p[metric.field]);
@@ -469,115 +586,107 @@ function drawChart() {
   const dataMin = Math.min(0, ...ys), dataMax = Math.max(0, ...ys);
   const axis = niceAxisTicks(dataMin, dataMax, 5, metric.integer);
   const minY = axis.min, maxY = axis.max;
+  const plotW = W - padL - padR;
 
-  const xScale = x => padL + (W - padL - padR) * (x - minX) / (maxX - minX);
+  const xScale = x => padL + plotW * (x - minX) / (maxX - minX);
   const yScale = y => padT + (H - padT - padB) * (1 - (y - minY) / (maxY - minY));
 
-  const ns = "http://www.w3.org/2000/svg";
-  const addEl = (tag, attrs) => {
-    const el = document.createElementNS(ns, tag);
-    for (const k in attrs) el.setAttribute(k, attrs[k]);
-    svg.appendChild(el);
-    return el;
-  };
-
-  // Horizontal gridlines + y-axis labels, at the "nice" step computed above - so the
-  // gap between any two labels is always a round number (e.g. steps of 500, not 405.8).
-  const tickCount = Math.round((axis.max - axis.min) / axis.step);
-  for (let i = 0; i <= tickCount; i++) {
-    const y = axis.min + i * axis.step;
-    const yPix = yScale(y);
-    addEl("line", { x1: padL, x2: W - padR, y1: yPix, y2: yPix, class: "chart-gridline" });
-    addEl("text", { x: padL - 8, y: yPix + 4, "text-anchor": "end", class: "chart-axis-label" })
-      .textContent = fmt(y, axis.decimals) + " " + metric.unit;
-  }
+  drawYAxis(add, axis, yScale, padL, W - padR, metric.unit);
 
   // x-axis labels (5 ticks).
   const ticks = 5;
   for (let i = 0; i <= ticks; i++) {
     const x = minX + (maxX - minX) * i / ticks;
-    addEl("text", { x: xScale(x), y: H - 4, "text-anchor": i === 0 ? "start" : (i === ticks ? "end" : "middle"), class: "chart-axis-label" })
+    add("text", { x: xScale(x), y: H - 4, "text-anchor": i === 0 ? "start" : (i === ticks ? "end" : "middle"), class: "chart-axis-label" })
       .textContent = rangeLabel(currentRange, x);
   }
 
   // Area + line.
   const linePath = points.map((p, i) => (i === 0 ? "M" : "L") + xScale(p.bucket_ts) + "," + yScale(p[metric.field])).join(" ");
   const areaPath = linePath + ` L${xScale(maxX)},${yScale(minY)} L${xScale(minX)},${yScale(minY)} Z`;
-  addEl("path", { d: areaPath, class: "chart-area" });
-  addEl("path", { d: linePath, class: "chart-line" });
+  add("path", { d: areaPath, class: "chart-area" });
+  add("path", { d: linePath, class: "chart-line" });
 
-  // Hover layer: an invisible full-height rect capturing mousemove, plus a
+  // Hover layer: an invisible full-height rect capturing pointer movement, plus a
   // crosshair line and dot that get repositioned to the nearest point.
-  const crosshair = addEl("line", { x1: 0, x2: 0, y1: padT, y2: H - padB, class: "chart-crosshair" });
+  const crosshair = add("line", { x1: 0, x2: 0, y1: padT, y2: H - padB, class: "chart-crosshair" });
   crosshair.style.display = "none";
-  const dot = addEl("circle", { r: 4, class: "chart-dot" });
+  const dot = add("circle", { r: 4, class: "chart-dot" });
   dot.style.display = "none";
-  const hitRect = addEl("rect", { x: padL, y: padT, width: W - padL - padR, height: H - padT - padB, fill: "transparent" });
+  const hitRect = add("rect", { x: padL, y: padT, width: plotW, height: H - padT - padB, fill: "transparent" });
 
-  const tooltip = document.getElementById("chart-tooltip");
-  const wrap = document.getElementById("chart-wrap");
-
-  function pointerToIndex(clientX) {
-    const rect = svg.getBoundingClientRect();
-    // The plotted line only spans [padL, W-padR] in SVG user units (xScale's own output
-    // range), not the full [0, W] of the element - map against that same range, clamped,
-    // or the crosshair drifts away from the actual pointer position (worse the narrower
-    // the chart, since the axis-label margins are a bigger share of the total width).
-    const plotX = clientX - rect.left;
-    const frac = Math.max(0, Math.min(1, (plotX - padL) / (W - padL - padR)));
-    const x = minX + (maxX - minX) * frac;
+  attachScrub(hitRect, (clientX) => {
+    const x = minX + (maxX - minX) * pointerFraction(svg, clientX, padL, plotW);
     let closest = 0, best = Infinity;
     for (let i = 0; i < points.length; i++) {
       const d = Math.abs(points[i].bucket_ts - x);
       if (d < best) { best = d; closest = i; }
     }
-    return closest;
-  }
-
-  function showCrosshairAt(clientX) {
-    const i = pointerToIndex(clientX);
-    const p = points[i];
+    const p = points[closest];
     const xPix = xScale(p.bucket_ts), yPix = yScale(p[metric.field]);
     crosshair.setAttribute("x1", xPix); crosshair.setAttribute("x2", xPix);
     crosshair.style.display = "";
     dot.setAttribute("cx", xPix); dot.setAttribute("cy", yPix);
     dot.style.display = "";
-
-    const wrapRect = wrap.getBoundingClientRect();
-    const svgRect = svg.getBoundingClientRect();
-    tooltip.style.left = (svgRect.left - wrapRect.left + (xPix / W) * svgRect.width) + "px";
-    tooltip.style.top = (svgRect.top - wrapRect.top + (yPix / H) * svgRect.height) + "px";
-    tooltip.innerHTML = fmt(p[metric.field], metric.digits) + " " + metric.unit +
-      '<br><span class="t-time">' + new Date(p.bucket_ts * 1000).toLocaleString() + "</span>";
-    tooltip.hidden = false;
-  }
-
-  function hideCrosshair() {
+    showTooltip(svg, W, H, xPix, yPix, fmt(p[metric.field], metric.digits) + " " + metric.unit +
+      '<br><span class="t-time">' + new Date(p.bucket_ts * 1000).toLocaleString() + "</span>");
+  }, () => {
     crosshair.style.display = "none";
     dot.style.display = "none";
-    tooltip.hidden = true;
+    hideTooltip();
+  });
+}
+
+function drawBars({ svg, add, W, H, padL, padR, padT, padB }, metric) {
+  const period = currentHistory && currentHistory.period;
+  const bars = (currentHistory && currentHistory.bars || []).map(b => ({
+    ...b,
+    value: b[metric.field] === null || b[metric.field] === undefined ? null : b[metric.field] * (metric.scale || 1),
+  }));
+  const values = bars.filter(b => b.value !== null).map(b => b.value);
+  if (values.length === 0) { drawEmpty(add, W, H); return; }
+
+  // Every bar gets an equal-width slot, empty or not, so the time axis stays regular.
+  const dataMin = Math.min(0, ...values), dataMax = Math.max(0, ...values);
+  const axis = niceAxisTicks(dataMin, dataMax, 5, metric.integer);
+  const plotW = W - padL - padR;
+  const slot = plotW / bars.length;
+  const barW = Math.max(1, slot * 0.75);
+  const yScale = y => padT + (H - padT - padB) * (1 - (y - axis.min) / (axis.max - axis.min));
+
+  drawYAxis(add, axis, yScale, padL, W - padR, metric.unit);
+
+  // x-axis labels: about 6 of them, on evenly spaced bars, centered under their bar.
+  const labelEvery = Math.max(1, Math.ceil(bars.length / 6));
+  for (let i = 0; i < bars.length; i += labelEvery) {
+    add("text", { x: padL + slot * (i + 0.5), y: H - 4, "text-anchor": "middle", class: "chart-axis-label" })
+      .textContent = barLabel(period, bars[i].start_ts);
   }
 
-  hitRect.addEventListener("mousemove", (ev) => showCrosshairAt(ev.clientX));
-  hitRect.addEventListener("mouseleave", hideCrosshair);
+  const zeroPix = yScale(0);
+  const rects = bars.map((b, i) => {
+    if (b.value === null) return null;
+    const yPix = yScale(b.value);
+    return add("rect", {
+      x: padL + slot * i + (slot - barW) / 2, width: barW,
+      y: Math.min(yPix, zeroPix), height: Math.max(1, Math.abs(zeroPix - yPix)),
+      class: "chart-bar",
+    });
+  });
+  if (dataMin < 0) add("line", { x1: padL, x2: W - padR, y1: zeroPix, y2: zeroPix, class: "chart-zero" });
 
-  // Touch: without these, a horizontal drag over the chart gets claimed by the browser
-  // as a page-scroll/pan gesture (nothing here to preventDefault on), so only a single
-  // stationary tap ever registered - no dragging-to-scrub like on desktop. preventDefault
-  // stops that gesture from taking over; { passive: false } is required for
-  // preventDefault to have any effect on a touch listener. touch-action: none on
-  // .chart-svg-wrap (above) reinforces the same intent declaratively, since some browsers
-  // decide "is this a scroll" before JS gets a chance to run.
-  hitRect.addEventListener("touchstart", (ev) => {
-    showCrosshairAt(ev.touches[0].clientX);
-    ev.preventDefault();
-  }, { passive: false });
-  hitRect.addEventListener("touchmove", (ev) => {
-    showCrosshairAt(ev.touches[0].clientX);
-    ev.preventDefault();
-  }, { passive: false });
-  hitRect.addEventListener("touchend", hideCrosshair);
-  hitRect.addEventListener("touchcancel", hideCrosshair);
+  const hitRect = add("rect", { x: padL, y: padT, width: plotW, height: H - padT - padB, fill: "transparent" });
+  let hovered = null;
+  const unhover = () => { if (hovered) hovered.classList.remove("hover"); hovered = null; };
+  attachScrub(hitRect, (clientX) => {
+    const i = Math.min(bars.length - 1, Math.floor(pointerFraction(svg, clientX, padL, plotW) * bars.length));
+    const b = bars[i];
+    unhover();
+    if (rects[i]) { hovered = rects[i]; hovered.classList.add("hover"); }
+    const value = b.value === null ? "no data" : fmt(b.value, metric.digits) + " " + metric.unit;
+    showTooltip(svg, W, H, padL + slot * (i + 0.5), b.value === null ? zeroPix : yScale(Math.max(b.value, 0)),
+      value + '<br><span class="t-time">' + barTooltipTime(period, b) + "</span>");
+  }, () => { unhover(); hideTooltip(); });
 }
 
 metricSelect.addEventListener("change", drawChart);
@@ -587,6 +696,14 @@ document.getElementById("range-buttons").addEventListener("click", (ev) => {
   for (const b of document.querySelectorAll("#range-buttons button")) b.classList.remove("active");
   btn.classList.add("active");
   currentRange = btn.dataset.range;
+  loadHistory();
+});
+document.getElementById("mode-buttons").addEventListener("click", (ev) => {
+  const btn = ev.target.closest("button[data-mode]");
+  if (!btn || btn.dataset.mode === currentMode) return;
+  for (const b of document.querySelectorAll("#mode-buttons button")) b.classList.remove("active");
+  btn.classList.add("active");
+  currentMode = btn.dataset.mode;
   loadHistory();
 });
 
@@ -634,11 +751,18 @@ class _DashboardRequestHandler(BaseHTTPRequestHandler):
             self._send(404, b'{"error": "history logging is disabled"}', "application/json")
             return
         range_name = query.get("range", ["24h"])[0]
+        mode = query.get("mode", ["line"])[0]
+        if mode not in ("line", "bars"):
+            self._send(400, b'{"error": "invalid mode"}', "application/json")
+            return
         if range_name not in RANGE_PRESETS:
             self._send(400, b'{"error": "invalid range"}', "application/json")
             return
         try:
-            result = query_range_preset(db_path, range_name)
+            if mode == "bars":
+                result = query_bars(db_path, range_name)
+            else:
+                result = query_range_preset(db_path, range_name)
         except sqlite3.Error as e:
             logger.warning("History query failed: %s", e)
             self._send(500, b'{"error": "query failed"}', "application/json")

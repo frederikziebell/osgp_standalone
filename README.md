@@ -88,6 +88,12 @@ and every chart range query still comes back in well under a second, even after 
 accumulated history — queries only ever scan the rows inside the requested window, not
 the whole table.
 
+A Line/Bars switch next to the range buttons turns the chart into a bar chart that
+summarizes each period: one bar per hour (24h), per 4 hours (week), per day (month) or
+per week (year), aligned to the local clock (days start at midnight, weeks on Monday).
+Power metrics show the average power over the period; the energy metrics show the energy
+used (or exported) in it, in kWh, rather than the ever-growing counter itself.
+
 To keep the file bounded over many years without losing the shape of old data, once a
 calendar year becomes more than a year old its rows are automatically consolidated from
 1-minute to 5-minute resolution (checked once a day; safe to run more than once). For
