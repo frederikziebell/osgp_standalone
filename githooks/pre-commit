@@ -26,6 +26,11 @@ if ! "$PYTHON" tests/test_ecotracker_reader.py; then
     exit 1
 fi
 
+if ! "$PYTHON" tests/test_clean_history.py; then
+    echo "pre-commit: history cleanup tests failed - commit aborted." >&2
+    exit 1
+fi
+
 if ! "$PYTHON" tests/run_integration.py > /dev/null; then
     echo "pre-commit: integration test failed - commit aborted." >&2
     exit 1

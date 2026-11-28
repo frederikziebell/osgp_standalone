@@ -148,6 +148,7 @@ A few more stats round it out:
 | `ecotracker_reader.py` | Polls the EcoTracker's `/v1/json` endpoint |
 | `dashboard.py` | LAN live-readings dashboard |
 | `history.py` | SQLite history logging, coarsening, and chart queries |
+| `clean_history.py` | One-off cleanup of corrupt readings from the 2026 EcoTracker firmware bug |
 | `sysinfo.py` | CPU load / memory / temperature / WiFi stats for the dashboard |
 | `service.sh` | systemd service install/start/stop/restart/uninstall |
 | `tests/` | see below |
@@ -169,11 +170,27 @@ that matter most:
   refreshes its own reading about every 10s, so polling faster doesn't get you
   anything newer, just more identical requests.
 
+## Cleaning up corrupt readings
+
+Between 2026-09-25 and 2026-11-13 the EcoTracker firmware sporadically reported corrupt
+values (millions of watts, energy counters stepping backwards), which flattened the
+charts into a few spikes. `clean_history.py` sets those fields to NULL (the charts skip
+NULLs):
+
+```bash
+python3 clean_history.py --dry-run history.sqlite3   # report what would change
+python3 clean_history.py history.sqlite3             # back up, clean, VACUUM
+```
+
+It writes a timestamped `.bak-*` copy first, and running it again is a no-op once the
+data is clean. If it starts finding new corrupt values, the firmware bug is back.
+
 ## Tests
 
 ```bash
 python3 tests/test_ecotracker_reader.py   # unit tests, mocked HTTP responses
 python3 tests/test_history.py             # SQLite history logging/coarsening/queries
+python3 tests/test_clean_history.py       # detection of corrupt historical readings
 python3 tests/run_integration.py          # full run against a real local fake EcoTracker server
 ```
 
