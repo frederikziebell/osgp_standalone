@@ -77,6 +77,9 @@ def query_dashboard_then_interrupt():
             captured["history"] = json.loads(resp.read())
         with urllib.request.urlopen("http://127.0.0.1:18080/api/history?range=24h&mode=bars", timeout=2) as resp:
             captured["bars"] = json.loads(resp.read())
+        today = time.strftime("%Y-%m-%d")
+        with urllib.request.urlopen("http://127.0.0.1:18080/api/meter-reading?date=" + today, timeout=2) as resp:
+            captured["meter"] = json.loads(resp.read())
     except Exception as e:
         captured["error"] = repr(e)
     finally:
@@ -102,6 +105,8 @@ assert history is not None and len(history["points"]) >= 1, "no history was logg
 bars = captured.get("bars")
 assert bars is not None and len(bars["bars"]) == 24, "bar-chart history missing"
 assert bars["bars"][-1]["power_w"] == 1791.0, "current hour's bar doesn't reflect the logged readings"
+meter = captured.get("meter")
+assert meter is not None and meter["reading"]["value"] == 5223683.0, "meter reading lookup failed"
 assert history_db_written, "history was not logged to the configured historyDbPath"
 
 print("\nIntegration run OK")

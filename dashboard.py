@@ -11,10 +11,12 @@ import json
 import logging
 import sqlite3
 import threading
+import time
+from datetime import date, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from history import RANGE_PRESETS, query_bars, query_range_preset
+from history import RANGE_PRESETS, meter_reading_at, query_bars, query_range_preset
 from sysinfo import get_system_stats
 
 logger = logging.getLogger("Dashboard")
@@ -129,7 +131,7 @@ DASHBOARD_HTML = """<!doctype html>
     font: inherit; font-size: 13px; color: var(--text); background: var(--page);
     border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px;
   }
-  .chart-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+  .chart-picker { display: flex; align-items: center; gap: 8px; }
   .range-buttons { display: flex; gap: 4px; }
   .range-buttons button {
     font: inherit; font-size: 13px; color: var(--text-2); background: transparent;
@@ -154,6 +156,14 @@ DASHBOARD_HTML = """<!doctype html>
     box-shadow: 0 2px 8px rgba(0,0,0,0.15); transform: translate(-50%, -110%);
   }
   .chart-tooltip .t-time { color: var(--text-2); }
+
+  .meter-reading { margin-top: 12px; font-size: 14px; color: var(--text-2); display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; }
+  .meter-reading input {
+    font: inherit; font-size: 13px; color: var(--text); background: var(--surface);
+    border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px;
+  }
+  .meter-reading .value { color: var(--text); font-weight: 600; }
+  .meter-reading .note { color: var(--muted); font-size: 12px; }
 </style>
 </head>
 <body>
@@ -189,24 +199,30 @@ DASHBOARD_HTML = """<!doctype html>
 
   <div class="chart-card">
     <div class="chart-controls">
-      <select id="metric-select"></select>
-      <div class="chart-buttons">
+      <div class="chart-picker">
+        <select id="metric-select"></select>
         <div class="range-buttons" id="mode-buttons">
           <button data-mode="line" class="active">Line</button>
           <button data-mode="bars">Bars</button>
         </div>
-        <div class="range-buttons" id="range-buttons">
-          <button data-range="24h" class="active">24h</button>
-          <button data-range="week">Week</button>
-          <button data-range="month">Month</button>
-          <button data-range="year">Year</button>
-        </div>
+      </div>
+      <div class="range-buttons" id="range-buttons">
+        <button data-range="24h" class="active">24h</button>
+        <button data-range="week">Week</button>
+        <button data-range="month">Month</button>
+        <button data-range="year">Year</button>
       </div>
     </div>
     <div class="chart-svg-wrap" id="chart-wrap">
       <svg id="chart-svg" viewBox="0 0 800 260" preserveAspectRatio="none"></svg>
       <div class="chart-tooltip" id="chart-tooltip" hidden></div>
     </div>
+  </div>
+
+  <div class="meter-reading">
+    <label for="meter-date">Meter reading on</label>
+    <input type="date" id="meter-date">
+    <span id="meter-value">&#8211;</span>
   </div>
 </div>
 
@@ -710,6 +726,56 @@ document.getElementById("mode-buttons").addEventListener("click", (ev) => {
 loadHistory();
 setInterval(loadHistory, 60000);
 
+// ---------------------------------------------------------------------
+// Meter reading on a given day: the import counter as logged at 00:00 that day, for
+// when the electricity company asks for a reading of the meter itself.
+// ---------------------------------------------------------------------
+
+const meterDate = document.getElementById("meter-date");
+const meterValue = document.getElementById("meter-value");
+
+function localIsoDate(d) {
+  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" +
+    String(d.getDate()).padStart(2, "0");
+}
+
+function formatMeterReading(reading, midnightTs) {
+  // Floored, not rounded: a meter's display never shows a kWh it hasn't reached yet.
+  let text = '<span class="value">' + fmt(Math.floor(reading.value / 1000), 0) + " kWh</span>";
+  // Only mention when the reading is from noticeably earlier/later than midnight (no
+  // row exactly then, e.g. logging was down) - otherwise it's just noise.
+  if (Math.abs(reading.ts - midnightTs) > 300) {
+    text += ' <span class="note">(logged ' + new Date(reading.ts * 1000).toLocaleString([],
+      { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) + ")</span>";
+  }
+  return text;
+}
+
+let meterRequestSeq = 0;
+
+async function loadMeterReading() {
+  const seq = ++meterRequestSeq;
+  if (!meterDate.value) { meterValue.textContent = "–"; return; }
+  let data = null, error = null;
+  try {
+    const res = await fetch("/api/meter-reading?date=" + encodeURIComponent(meterDate.value), { cache: "no-store" });
+    data = await res.json();
+    if (!res.ok) error = data.error || "lookup failed";
+  } catch (e) {
+    error = "lookup failed";
+  }
+  if (seq !== meterRequestSeq) return;
+  if (error) { meterValue.textContent = error; return; }
+  meterValue.innerHTML = data.reading ? formatMeterReading(data.reading, data.ts)
+                                      : "no reading logged around then";
+}
+
+const today = localIsoDate(new Date());
+meterDate.value = today;
+meterDate.max = today;
+meterDate.addEventListener("change", loadMeterReading);
+loadMeterReading();
+
 // Redraw on resize/orientation-change so the viewBox keeps matching the real width
 // (e.g. rotating a phone, or resizing a desktop window) - debounced since 'resize'
 // fires continuously while dragging.
@@ -738,6 +804,8 @@ class _DashboardRequestHandler(BaseHTTPRequestHandler):
             self._send(200, body, "application/json")
         elif parsed.path == "/api/history":
             self._handle_history(parse_qs(parsed.query))
+        elif parsed.path == "/api/meter-reading":
+            self._handle_meter_reading(parse_qs(parsed.query))
         elif parsed.path == "/api/system":
             db_path = getattr(self.server, "history_db_path", None)
             self._send(200, json.dumps(get_system_stats(db_path=db_path)).encode("utf-8"),
@@ -768,6 +836,33 @@ class _DashboardRequestHandler(BaseHTTPRequestHandler):
             self._send(500, b'{"error": "query failed"}', "application/json")
             return
         self._send(200, json.dumps(result).encode("utf-8"), "application/json")
+
+    def _handle_meter_reading(self, query):
+        db_path = getattr(self.server, "history_db_path", None)
+        if not db_path:
+            self._send_json(404, {"error": "history logging is disabled"})
+            return
+        try:
+            day = date.fromisoformat(query.get("date", [""])[0])
+        except ValueError:
+            self._send_json(400, {"error": "invalid date"})
+            return
+        # Midnight in the reader's own local time - the same clock the bar chart's days
+        # follow.
+        midnight_ts = int(datetime(day.year, day.month, day.day).timestamp())
+        if midnight_ts > time.time():
+            self._send_json(400, {"error": "that day hasn't started yet"})
+            return
+        try:
+            reading = meter_reading_at(db_path, midnight_ts)
+        except sqlite3.Error as e:
+            logger.warning("Meter reading lookup failed: %s", e)
+            self._send_json(500, {"error": "lookup failed"})
+            return
+        self._send_json(200, {"date": day.isoformat(), "ts": midnight_ts, "reading": reading})
+
+    def _send_json(self, status, data):
+        self._send(status, json.dumps(data).encode("utf-8"), "application/json")
 
     def _send(self, status, body, content_type):
         self.send_response(status)

@@ -244,6 +244,33 @@ def query_bars(db_path, range_name, now=None):
     return {"range": range_name, "period": period, "bars": bars}
 
 
+# How far from the requested time a meter reading may be and still count for it - e.g.
+# if logging was down across midnight, a reading from 00:20 is still the right kWh.
+METER_READING_MAX_DISTANCE_SECONDS = 24 * 3600
+
+
+def meter_reading_at(db_path, ts, max_distance=METER_READING_MAX_DISTANCE_SECONDS):
+    """The import counter (energy_in_wh) as close as possible to `ts`, as {'value': Wh,
+    'ts': when that reading was logged}, or None if there's no reading within
+    max_distance. The nearest reading on either side wins, so a missing or nulled row
+    exactly at `ts` doesn't leave a gap."""
+    con = _connect(db_path)
+    try:
+        candidates = [
+            con.execute(
+                "SELECT ts, energy_in_wh FROM readings WHERE ts %s ? AND energy_in_wh "
+                "IS NOT NULL ORDER BY ts %s LIMIT 1" % (op, order), (ts,)).fetchone()
+            for op, order in (("<=", "DESC"), (">=", "ASC"))
+        ]
+    finally:
+        con.close()
+    candidates = [c for c in candidates if c is not None and abs(c[0] - ts) <= max_distance]
+    if not candidates:
+        return None
+    reading_ts, value = min(candidates, key=lambda c: abs(c[0] - ts))
+    return {"value": value, "ts": reading_ts}
+
+
 def coarsen_year(db_path, year):
     """Consolidates every raw row in the given calendar year (local time) down to
     COARSEN_BUCKET_SECONDS-resolution averages, in a single transaction. Safe to call

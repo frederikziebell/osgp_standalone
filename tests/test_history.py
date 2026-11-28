@@ -217,5 +217,35 @@ class TestBars(HistoryTestCase):
         self.assertAlmostEqual(bars[-1]["power_phase1_w"], 52.5)
 
 
+class TestMeterReading(HistoryTestCase):
+    def _insert(self, ts, energy_in):
+        history.insert_reading(self.db_path, {"energy_in_wh": energy_in, "power_w": 1.0}, now=ts)
+
+    def test_exact_match(self):
+        self._insert(T_MIDNIGHT - 60, 999.0)
+        self._insert(T_MIDNIGHT, 1000.0)
+        self.assertEqual(history.meter_reading_at(self.db_path, T_MIDNIGHT),
+                         {"value": 1000.0, "ts": T_MIDNIGHT})
+
+    def test_nearest_reading_on_either_side(self):
+        self._insert(T_MIDNIGHT - 3600, 990.0)
+        self._insert(T_MIDNIGHT + 600, 1001.0)
+        self.assertEqual(history.meter_reading_at(self.db_path, T_MIDNIGHT),
+                         {"value": 1001.0, "ts": T_MIDNIGHT + 600})
+
+    def test_nulled_rows_are_skipped(self):
+        self._insert(T_MIDNIGHT - 120, 998.0)
+        self._insert(T_MIDNIGHT, None)
+        self.assertEqual(history.meter_reading_at(self.db_path, T_MIDNIGHT),
+                         {"value": 998.0, "ts": T_MIDNIGHT - 120})
+
+    def test_nothing_close_enough(self):
+        self._insert(T_MIDNIGHT - 2 * 86400, 900.0)
+        self.assertIsNone(history.meter_reading_at(self.db_path, T_MIDNIGHT))
+
+
+T_MIDNIGHT = 1_795_820_400
+
+
 if __name__ == "__main__":
     unittest.main()

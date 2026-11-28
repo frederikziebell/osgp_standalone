@@ -94,6 +94,11 @@ per week (year), aligned to the local clock (days start at midnight, weeks on Mo
 Power metrics show the average power over the period; the energy metrics show the energy
 used (or exported) in it, in kWh, rather than the ever-growing counter itself.
 
+Below the chart, "Meter reading on <date>" looks up the import counter (energy in) at
+00:00 of the chosen day, floored to whole kWh - handy when the electricity company asks
+for a meter reading for a past date. If nothing was logged exactly at midnight, the
+nearest reading within 24 hours is shown, together with when it was logged.
+
 To keep the file bounded over many years without losing the shape of old data, once a
 calendar year becomes more than a year old its rows are automatically consolidated from
 1-minute to 5-minute resolution (checked once a day; safe to run more than once). For
