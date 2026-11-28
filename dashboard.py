@@ -153,7 +153,7 @@ DASHBOARD_HTML = """<!doctype html>
   .chart-tooltip {
     position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--border);
     border-radius: 6px; padding: 6px 10px; font-size: 12px; color: var(--text); white-space: nowrap;
-    box-shadow: 0 2px 8px rgba(0,0,0,0.15); transform: translate(-50%, -110%);
+    box-shadow: 0 2px 8px rgba(0,0,0,0.15); top: 0;
   }
   .chart-tooltip .t-time { color: var(--text-2); }
 
@@ -526,14 +526,19 @@ function drawYAxis(add, axis, yScale, x1, x2, unit) {
   }
 }
 
-function showTooltip(svg, W, H, xPix, yPix, html) {
+// The tooltip sits at a fixed height at the top of the chart and only follows the pointer
+// sideways, so the eye doesn't have to chase it up and down the line. It's clamped to
+// the chart's width: centered on a point near either edge it would stick out past the
+// card, which on a phone widens the page and brings back horizontal scrolling.
+function showTooltip(svg, W, xPix, html) {
   const tooltip = document.getElementById("chart-tooltip");
   const wrapRect = document.getElementById("chart-wrap").getBoundingClientRect();
   const svgRect = svg.getBoundingClientRect();
-  tooltip.style.left = (svgRect.left - wrapRect.left + (xPix / W) * svgRect.width) + "px";
-  tooltip.style.top = (svgRect.top - wrapRect.top + (yPix / H) * svgRect.height) + "px";
   tooltip.innerHTML = html;
   tooltip.hidden = false;
+  const center = svgRect.left - wrapRect.left + (xPix / W) * svgRect.width;
+  const maxLeft = Math.max(0, wrapRect.width - tooltip.offsetWidth);
+  tooltip.style.left = Math.min(maxLeft, Math.max(0, center - tooltip.offsetWidth / 2)) + "px";
 }
 
 function hideTooltip() {
@@ -644,7 +649,7 @@ function drawLine({ svg, add, W, H, padL, padR, padT, padB }, metric) {
     crosshair.style.display = "";
     dot.setAttribute("cx", xPix); dot.setAttribute("cy", yPix);
     dot.style.display = "";
-    showTooltip(svg, W, H, xPix, yPix, fmt(p[metric.field], metric.digits) + " " + metric.unit +
+    showTooltip(svg, W, xPix, fmt(p[metric.field], metric.digits) + " " + metric.unit +
       '<br><span class="t-time">' + new Date(p.bucket_ts * 1000).toLocaleString() + "</span>");
   }, () => {
     crosshair.style.display = "none";
@@ -700,8 +705,7 @@ function drawBars({ svg, add, W, H, padL, padR, padT, padB }, metric) {
     unhover();
     if (rects[i]) { hovered = rects[i]; hovered.classList.add("hover"); }
     const value = b.value === null ? "no data" : fmt(b.value, metric.digits) + " " + metric.unit;
-    showTooltip(svg, W, H, padL + slot * (i + 0.5), b.value === null ? zeroPix : yScale(Math.max(b.value, 0)),
-      value + '<br><span class="t-time">' + barTooltipTime(period, b) + "</span>");
+    showTooltip(svg, W, padL + slot * (i + 0.5), value + '<br><span class="t-time">' + barTooltipTime(period, b) + "</span>");
   }, () => { unhover(); hideTooltip(); });
 }
 
